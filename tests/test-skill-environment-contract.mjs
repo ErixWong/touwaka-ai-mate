@@ -41,6 +41,10 @@ function withTempRuntimeEnv(callback) {
   try {
     fs.mkdirSync(process.env.DATA_BASE_PATH, { recursive: true });
     fs.mkdirSync(process.env.SKILLS_BASE_PATH, { recursive: true });
+    // buildSkillEnvironment() 以 DB 为权威：source_path 解析出的目录必须真的存在，
+    // 缺了直接抛错（issue #1318）。下面多数用例传的 source_path 是 'demo-skill'，
+    // 所以夹具负责把它建出来；要测「缺目录」的用例自己换一个名字。
+    fs.mkdirSync(path.join(process.env.SKILLS_BASE_PATH, 'demo-skill'), { recursive: true });
     fs.mkdirSync(process.env.FONTS_BASE_PATH, { recursive: true });
     return callback(tempRoot);
   } finally {
@@ -170,11 +174,49 @@ function testOptionalContractFieldsStayAbsentWhenNotConfigured() {
   });
 }
 
+function testThrowsWhenSkillDirectoryIsMissing() {
+  withTempRuntimeEnv(() => {
+    const loader = new SkillLoader({});
+    const sourcePath = 'missing-skill';
+    const resolvedPath = path.join(process.env.SKILLS_BASE_PATH, sourcePath);
+
+    assert.ok(!fs.existsSync(resolvedPath), 'fixture must not create this skill directory');
+
+    assert.throws(
+      () => loader.buildSkillEnvironment(
+        'demo-skill',
+        {},
+        sourcePath,
+        'index.js',
+        {
+          userId: 'user-1',
+          workingDirectory: path.join(process.env.DATA_BASE_PATH, 'work'),
+        }
+      ),
+      (error) => {
+        assert.ok(error instanceof Error);
+        // 错误文案必须同时点名「解析后的绝对路径」与「原始 source_path」，
+        // 否则拿错误的人看不出是哪行 skills 指错了地方（也无法直接 stat 验证）。
+        assert.ok(
+          error.message.includes(resolvedPath),
+          `error must name the resolved absolute path, got: ${error.message}`,
+        );
+        assert.ok(
+          error.message.includes(sourcePath),
+          `error must name the raw source_path, got: ${error.message}`,
+        );
+        return true;
+      },
+    );
+  });
+}
+
 function main() {
   testBuildsCompleteSkillRuntimeEnv();
   testRejectsRelativeWorkingDirectory();
   testRequiresSourcePath();
   testOptionalContractFieldsStayAbsentWhenNotConfigured();
+  testThrowsWhenSkillDirectoryIsMissing();
 
   console.log('SkillLoader buildSkillEnvironment contract tests passed.');
 }
