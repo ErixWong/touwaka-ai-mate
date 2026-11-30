@@ -42,14 +42,22 @@ services:
         if [ ! -x /app/pydeps/bin/python3 ]; then
           echo 'Creating Python venv at /app/pydeps...'
           python3 -m venv /app/pydeps
+          # 新建/重建 venv 后旧标记必须作废：venv 已损但 .req-hash 还在时，
+          # 哈希相同会让依赖安装被跳过，留下一套「有标记、没包」的空 venv。
+          rm -f /app/pydeps/.req-hash
         fi
         REQ_HASH=$(md5sum /app/requirements.txt | cut -d' ' -f1)
         if [ "$(cat /app/pydeps/.req-hash 2>/dev/null)" != "$REQ_HASH" ]; then
           echo "Installing Python packages (requirements hash: $REQ_HASH)..."
-          /app/pydeps/bin/pip install --no-cache-dir --upgrade pip
-          /app/pydeps/bin/pip install --no-cache-dir -r /app/requirements.txt \
-            || echo 'ERROR: Python 依赖安装失败，Python 技能将不可用（下次启动会重试）'
-          echo "$REQ_HASH" > /app/pydeps/.req-hash
+          # 标记只在「解释器可用 + pip 可用 + 安装真的成功」时写；否则下次启动会重试。
+          if /app/pydeps/bin/pip install --no-cache-dir --upgrade pip \
+             && /app/pydeps/bin/pip install --no-cache-dir -r /app/requirements.txt \
+             && /app/pydeps/bin/python3 -c 'import sys' >/dev/null 2>&1; then
+            echo "$REQ_HASH" > /app/pydeps/.req-hash
+          else
+            echo 'ERROR: Python 依赖安装失败，Python 技能将不可用（下次启动会重试）'
+            rm -f /app/pydeps/.req-hash
+          fi
         fi
 
         if [ ! -d /app/node_modules ] || [ ! -f /app/node_modules/.package-lock.json ]; then
