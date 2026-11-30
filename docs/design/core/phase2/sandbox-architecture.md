@@ -1,842 +1,253 @@
-# 沙箱架构设计
+# 沙箱架构设计（执行容器 + 按用户 UID 隔离）
 
 > 创建时间：2026-03-01
-> 状态：设计完成；当前已落地跨平台执行器能力，但 `SandboxPool` 池化管理仍未实现
+> 重写时间：2026-11-30（#1316）
+> 状态：**设计定稿（§9 五项取舍已拍板），待实现**。本文取代 2026-03 版「SandboxPool + OpenSandbox 每沙箱一容器」方案——那套按容器粒度做隔离，与「单容器内按用户分家」的形态不兼容，且从未落地。
+> 关联：#1316（主单）· #1317（Python 依赖，已修）· #1318（技能台账与磁盘不一致）· #1319（内容出仓与制品化）
 
 ---
 
-## 1. 核心概念
+## 0. 结论先行
 
-### 1.1 两层角色模型
+**一个专用执行容器 `touwaka-exec`，容器内按用户开 Linux UID 分家。**
+touwaka 主程序（`touwaka-mate`）保持现状不动，负责：调度、装配、计量、写内容；执行容器只负责"以某个 uid 跑一段代码并回传结果"。
 
-权限由两层角色叠加决定：
+四条不变量（任何改动不得破坏）：
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ 第一层：用户角色 (User Role)                                  │
-│                                                              │
-│ 决定：全局权限上限                                            │
-│ ├── 目录上限: /work/{user_id}/                              │
-│ ├── 技能上限: max_skill_level                               │
-│ └── 敏感文件: 始终不可见 (.env, *.key)                       │
-│                                                              │
-│ 取值: guest(1), user(2), power_user(3), admin(4)            │
-└─────────────────────────────────────────────────────────────┘
-                            ↓ 继承并收窄
-┌─────────────────────────────────────────────────────────────┐
-│ 第二层：专家角色 (Expert Role)                                │
-│                                                              │
-│ 决定：在用户权限内的细分                                      │
-│ ├── 目录细分: 只能访问特定 Task 的特定 Phase 目录             │
-│ ├── 读写控制: 指定哪些只读、哪些读写                          │
-│ └── 技能选择: 从用户可用池中选择                              │
-│                                                              │
-│ 取值: dialog, analyst, worker, reviewer, orchestrator       │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### 1.2 专家分类
-
-| 类型 | 可见性 | 触发方式 | 沙箱类型 | 示例 |
-|------|--------|----------|----------|------|
-| **用户可见专家** | 用户可选择 | 用户发送消息 | dialog 沙箱 | 开发助手、翻译专家 |
-| **内部专家** | 用户不可见 | 主循环调度 | task-phase 沙箱 | Analyst, Worker, Reviewer |
-| **系统专家** | 仅管理员 | 系统管理 | admin 沙箱 | Skills Studio |
-
-### 1.3 沙箱隔离原则
-
-1. **同级隔离**：每个沙箱独立，不嵌套
-2. **权限收窄**：内部专家沙箱权限 ⊆ 用户权限
-3. **按需创建**：首次需要时创建，不预分配
-4. **闲置回收**：超过阈值自动销毁
+1. **执行容器里没有平台凭据**：无 `DB_PASSWORD`、无 `JWT_SECRET`、无 LLM key，也不挂 app 源码。
+2. **用户之间只共享只读内容**：技能/依赖/字体全部 `ro`；`rw` 只有该用户自己的工作区。
+3. **内容不进镜像**：技能、依赖、字体由主程序维护在宿主目录，容器只消费。改内容不需要重建镜像、不需要重开容器。
+4. **路径协议不变**：执行容器里挂的是**同一套绝对路径**（`/app/data/...`），因此 `lib/paths.js` 的现有函数、技能里的相对路径、`script_path` 返回值全部照旧。
 
 ---
 
-## 2. 架构总览
+## 1. 为什么不是"每用户一容器"
 
-### 2.1 系统架构图
+| 方案 | 隔离强度 | 代价 | 结论 |
+|---|---|---|---|
+| 每用户一容器 | 最强（PID/NET/挂载全隔离） | 200 用户 = 200 个容器常驻或冷启动；每容器一份解释器与依赖；NAS 单宿主内存吃不住 | **不用**（未来出现外部租户/每人独立端口预览时再启用） |
+| 单容器 + 按用户 UID | 文件与进程按 uid 分家；网络与 PID 空间共享 | 需要自研计量/预算/网络策略；共享 PID 空间下 `/proc` 有泄露面 | **采用** |
+| 现状（语言层软沙箱） | 无（vm 逃逸 + `child_process` 白名单） | 零成本 | 淘汰：app 以 root 跑且 env 有平台凭据 |
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      Core Service                            │
-│  ├── API Gateway                                             │
-│  ├── TaskOrchestrator (主循环调度器)                         │
-│  └── SandboxPool (沙箱池管理器)                              │
-└─────────────────────────────────────────────────────────────┘
-                              │
-         ┌────────────────────┼────────────────────┐
-         ▼                    ▼                    ▼
-┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐
-│ 用户对话沙箱     │    │ Task Worker 沙箱 │    │ Task Reviewer   │
-│ user_1_dialog   │    │ user_1_T001_wrk  │    │ user_1_T001_rev │
-│                 │    │                 │    │                 │
-│ /work/user_1/   │    │ /work/user_1/   │    │ /work/user_1/   │
-│   读写          │    │   T001/02-proc/ │    │   T001/03-rev/  │
-│ /skills 只读    │    │     读写        │    │     读写        │
-│ .env 不可见     │    │   T001/01-ana/  │    │   T001/ 只读    │
-│                 │    │     只读        │    │                 │
-└─────────────────┘    └─────────────────┘    └─────────────────┘
-         │                    │                    │
-         │                    │                    │
-    用户直接对话          主循环调度启动         主循环调度启动
-```
+**关于"共享 PID 空间"这条代价，必须写清后果**（它决定 secret 注入通道）：
 
-### 2.2 沙箱类型
-
-| 沙箱类型 | 命名规则 | 生命周期 | 用途 |
-|----------|----------|----------|------|
-| **dialog** | `{user_id}_dialog` | 用户会话期间 | 用户与专家对话 |
-| **task-phase** | `{user_id}_{task_id}_{phase}` | Task 阶段执行期间 | 内部专家执行任务 |
-| **admin** | `admin_{purpose}` | 管理操作期间 | 系统管理 |
+- `/proc/<pid>/cmdline` **世界可读** ⇒ 任何 secret 都不许进 argv；
+- `/proc/<pid>/environ` 只有同 uid 或 root 可读 ⇒ **env 在"按 uid 分家"的前提下是可用的**（这是选择本形态的一个正向理由，不只是妥协）；
+- 结论：secret 走 **per-invocation 子进程 env** 或 stdin，且**不许**把别人的 secret 放进容器级共享 env（今天 `lib/skill-loader.js:884-891` 是容器级 `SKILL_<KEY>`，迁移时必须改成按次注入）。
 
 ---
 
-## 3. SandboxPool 设计
-
-### 3.1 沙箱状态机
+## 2. 组件与职责边界
 
 ```
-     ┌──────────┐
-     │  IDLE    │ (不存在)
-     └────┬─────┘
-          │ acquire()
-          ▼
-     ┌──────────┐
-     │ CREATING │
-     └────┬─────┘
-          │ created
-          ▼
-     ┌──────────┐     release()     ┌──────────┐
-     │  ACTIVE  │──────────────────▶│  IDLE    │
-     └────┬─────┘                    └────┬─────┘
-          │                               │
-          │ acquire()                     │ timeout
-          │ (复用)                        │
-          └──────────────┐                ▼
-                         │          ┌──────────┐
-                         ▼          │DESTROYED │
-                    ┌──────────┐    └──────────┘
-                    │  ACTIVE  │
-                    └──────────┘
+┌──────────────────────────────┐        ┌─────────────────────────────────────┐
+│ touwaka-mate（app，保持现状）  │        │ touwaka-exec（执行容器）              │
+│                              │        │                                     │
+│ · 调度 / 装配 / 计量 / 预算    │  内部   │ · exec-agent（HTTP，仅内部网络）      │
+│ · 写内容：技能快照、deps-store │ ─────► │ · 按 uid 降权执行（setuid 子进程）    │
+│ · 平台 DB / LLM / JWT         │  令牌   │ · 无平台凭据、无 app 源码             │
+│ · 驻留技能进程（不移出）        │        │ · rlimit + 网络白名单                 │
+└──────────────────────────────┘        └─────────────────────────────────────┘
+        │                                            ▲
+        └──────────── 宿主目录（同一棵 data 树）────────┘
+              ro: skills / deps / fonts / attachments
+              rw: work/<userId>（属主 = 该用户 uid）
 ```
 
-### 3.2 核心接口
+**主程序负责的三件事，都是"写"**（已有代码事实支撑，不是新增概念）：
 
-```javascript
-class SandboxPool {
-  constructor(options = {}) {
-    this.maxIdleTime = options.maxIdleTime || 5 * 60 * 1000;  // 5分钟
-    this.maxPerUser = options.maxPerUser || 10;
-    this.sandboxes = new Map();  // sandboxId -> SandboxInfo
-    this.userPools = new Map();  // userId -> Set<sandboxId>
-  }
+| 写什么 | 今天谁写 | 证据 |
+|---|---|---|
+| 技能目录 | `skill.controller.js` | `:1228` `mkdirSync`、`:1322`、`:1341` `writeFileSync` |
+| app 目录 | `app-market.service.js` | `:416 installApp()`、`:574 installAppMetadata()`、`:863 uninstallApp()` |
+| 依赖 | 容器启动脚本 | 见 #1317；迁移后改由主程序写 `deps-store` |
 
-  /**
-   * 获取沙箱（不存在则创建，闲置则复用）
-   */
-  async acquire(userId, expertRole, taskId = null, options = {}) {
-    const sandboxId = this.generateId(userId, expertRole, taskId);
-    
-    // 检查是否已存在
-    const existing = this.sandboxes.get(sandboxId);
-    if (existing && existing.status !== 'destroyed') {
-      if (existing.status === 'idle') {
-        // 复用闲置沙箱
-        existing.status = 'active';
-        existing.lastUsedAt = Date.now();
-        existing.idleSince = null;
-        return existing;
-      }
-      if (existing.status === 'active') {
-        // 已活跃，直接返回
-        return existing;
-      }
-    }
-    
-    // 检查用户沙箱数量限制
-    const userPool = this.userPools.get(userId) || new Set();
-    const activeCount = [...userPool].filter(id => 
-      this.sandboxes.get(id)?.status === 'active'
-    ).length;
-    
-    if (activeCount >= this.maxPerUser) {
-      // 尝试回收闲置沙箱
-      await this.reclaimIdleForUser(userId);
-      
-      // 再次检查
-      if (userPool.size >= this.maxPerUser) {
-        throw new Error(`User ${userId} reached max sandbox limit: ${this.maxPerUser}`);
-      }
-    }
-    
-    // 创建新沙箱
-    return this.createSandbox(userId, expertRole, taskId, options);
-  }
+**驻留技能不搬**：`lib/resident-skill-manager.js` 的 `spawn('node', [fullPath])` 带用户上下文 `{userId, accessToken, expertId, isAdmin}` 且长驻。它以某个用户 uid 跑进执行容器后，"谁能连上它的端口"没有答案。保留在 app 侧，沙箱只承担**一次性执行**。
 
-  /**
-   * 释放沙箱（标记为闲置，等待回收或复用）
-   */
-  async release(sandboxId) {
-    const sandbox = this.sandboxes.get(sandboxId);
-    if (!sandbox) return;
-    
-    sandbox.status = 'idle';
-    sandbox.idleSince = Date.now();
-  }
+---
 
-  /**
-   * 销毁沙箱
-   */
-  async destroy(sandboxId) {
-    const sandbox = this.sandboxes.get(sandboxId);
-    if (!sandbox) return;
-    
-    sandbox.status = 'destroying';
-    
-    // 调用平台执行器销毁
-    await this.executor.destroy(sandbox.sandboxName);
-    
-    // 从注册表移除
-    this.sandboxes.delete(sandboxId);
-    
-    const userPool = this.userPools.get(sandbox.userId);
-    if (userPool) {
-      userPool.delete(sandboxId);
-    }
-  }
+## 3. 挂载表（唯一权威）
 
-  /**
-   * 定期回收闲置沙箱
-   */
-  async reclaimIdle() {
-    const now = Date.now();
-    
-    for (const [sandboxId, sandbox] of this.sandboxes) {
-      if (sandbox.status === 'idle' && 
-          sandbox.idleSince && 
-          now - sandbox.idleSince > this.maxIdleTime) {
-        await this.destroy(sandboxId);
-      }
-    }
-  }
+执行容器挂的是**同一棵 data 树的子集**，绝对路径与 app 内完全一致 ⇒ 无路径翻译层。
 
-  /**
-   * 生成沙箱ID
-   */
-  generateId(userId, expertRole, taskId) {
-    if (taskId) {
-      return `${userId}_${taskId}_${expertRole}`;
-    }
-    return `${userId}_${expertRole}`;
-  }
+| 宿主路径 | 容器路径 | 模式 | 说明 |
+|---|---|---|---|
+| `<DATA_BASE_PATH>/skills`（= 快照 `active` 指针解出的目录） | `/app/data/skills` | **ro** | 技能源码；`SKILLS_BASE_PATH` 保持默认，`lib/paths.js:36` 无需改 |
+| `<DEPS_STORE>/py/<pyver>` | `/app/deps/py` | **ro** | 注入 `PYTHONPATH`；目录名带解释器版本（原生 wheel 绑 ABI） |
+| `<DEPS_STORE>/node` | `/app/deps/node` | **ro** | 注入 `NODE_PATH` |
+| `<DATA_BASE_PATH>/fonts` | `/app/data/fonts` | **ro** | `lib/paths.js:45` 默认值即此；技能里的 `FONTS_BASE_PATH/../../fonts` 四条候选路径全部命中 |
+| `<DATA_BASE_PATH>/kb-images`、`/attachments` | 同路径 | **ro** | 只读输入（见 §9 待决） |
+| `<DATA_BASE_PATH>/work` | `/app/data/work` | **rw** | 每个 `work/<userId>` 属主 = 该用户 uid、权限 `2770` |
+| 用户级临时目录 `<DATA_BASE_PATH>/work/<userId>/.tmp` | 同路径，并注入 `TMPDIR` | **rw** | 替代共享 `/tmp`（否则 `tmp` 类库会把别人的临时文件写进同一处） |
 
-  /**
-   * 创建新沙箱
-   */
-  async createSandbox(userId, expertRole, taskId, options) {
-    const sandboxId = this.generateId(userId, expertRole, taskId);
-    const sandboxName = `sb_${sandboxId}`;
-    
-    // 获取用户角色
-    const userRole = await this.getUserRole(userId);
-    
-    // 计算沙箱权限配置
-    const config = this.buildSandboxConfig(userId, userRole, expertRole, taskId);
-    
-    // 创建沙箱
-    sandbox.status = 'creating';
-    await this.executor.create(sandboxName, config);
-    
-    const sandbox = {
-      id: sandboxId,
-      sandboxName,
-      userId,
-      taskId,
-      expertRole,
-      status: 'active',
-      config,
-      createdAt: Date.now(),
-      lastUsedAt: Date.now(),
-      idleSince: null,
-    };
-    
-    this.sandboxes.set(sandboxId, sandbox);
-    
-    const userPool = this.userPools.get(userId) || new Set();
-    userPool.add(sandboxId);
-    this.userPools.set(userId, userPool);
-    
-    return sandbox;
-  }
+**不挂**：`/app`（app 源码）、`/app/.env`、`node_modules`（app 自己的）、`data/touwaka.db`、docker socket。
 
-  /**
-   * 构建沙箱配置（用户权限 ∩ 专家权限）
-   */
-  buildSandboxConfig(userId, userRole, expertRole, taskId) {
-    // 1. 获取用户角色基础配置
-    const userConfig = this.getUserRoleConfig(userRole);
-    
-    // 2. 获取专家角色配置
-    const expertConfig = this.getExpertRoleConfig(expertRole);
-    
-    // 3. 计算交集
-    return {
-      readonlyDirs: this.resolvePatterns(expertConfig.readonlyPatterns, userId, taskId),
-      readwriteDirs: this.resolvePatterns(expertConfig.readwritePatterns, userId, taskId),
-      blacklist: userConfig.blacklist,  // 继承用户级别的黑名单
-      maxMemory: Math.min(expertConfig.maxMemory, userConfig.maxMemory),
-      maxProcesses: Math.min(expertConfig.maxProcesses, userConfig.maxProcesses),
-      timeout: expertConfig.timeout,
-    };
-  }
+**宿主侧前置条件**（迁移清单，不是设计假设）：
+
+- `work/<userId>` 从 `root:root 755`（现状实测）改成 `<uid>:2770`；
+- app 仍以 root 运行 ⇒ app 读写工作区不受影响（这条使迁移不必同时改 app 的运行身份；见 §9 待决 2）；
+- 权限位用 `2770`（setgid）而不是 `2775`：目录内新建文件继承同一个组，避免"文件属主对了、组错了"。
+
+---
+
+## 4. 内容契约：快照与 deps-store
+
+### 4.1 技能快照（照搬 erix-station #946 的机制，不搬它的市场语义）
+
+```
+<SKILLS_STORE>/
+  snapshots/<contentHash>/...      # 只读内容，按内容哈希命名
+  active.json                      # {"version":1,"hash":"<contentHash>"}
+```
+
+- **写入**：同目录 `tmp-<rand>` 写完 → `fsync` → `rename` 原子替换 `active.json`。读者永远看到完整的旧版或完整的新版。
+- **清单形状恒定**：无技能时是 `{"version":1,"hash":null}`，不是空文件。
+- **`active.json` 只换指针**：执行容器挂的是"指针解出的目录"（bind mount 到具体 snapshot），切换后**新执行立刻用新版，正在跑的执行继续用旧版**（它已加载的模块指向旧 inode，天然一致）。
+- **版本判据是内容哈希，不是 `updated_at`**：现有缓存键用 `skill.updated_at`（`lib/db.js` 注释"用于缓存键"），但 `source_path` 指向的文件被运维手改而表行不动时，时间戳会漏更新 ⇒ 表时间戳只配当缓存提示，不配当"内容变了"的判据。
+- **装配不落盘**：装配谓词就是 `lib/db.js:826 getExpertSkills()` 那一条 SQL（`expert_skills.is_enabled=1 AND skills.is_active=1`）。快照**全局一份**，执行时由 app 传 `allowedSkillIds`；不做"每专家一个技能目录"（那会让快照数 = 专家数 × 内容版本数，且把执行期判断搬到磁盘上）。
+
+### 4.2 deps-store
+
+```
+<DEPS_STORE>/
+  py/<pyver>/site-packages/...     # pip --target 或 venv 的 site-packages
+  node/node_modules/...
+  locks/<pyver>.txt, node.txt      # 由清单生成，供对账
+```
+
+- **目录名带解释器版本**是硬约束：`sharp` / `ssh2` / `@napi-rs/canvas` / `PyMuPDF` 都是原生件，绑解释器与 C 库版本。升解释器 ⇒ deps 重算，判据就印在目录名上。
+- **新容器 libc 定 glibc**（与现基座 `nikolaik/python-nodejs:python3.12-nodejs22-bookworm` 一致）：根 `node_modules` 里 glibc 与 musl 两套 `.node` 都在（`@img/sharp-linux-x64` 与 `sharp-linuxmusl-x64`），换 musl 等于全部重编译。
+- **清单来源必须是技能自己声明的**：今天 19 个技能里只有 `compression` 有 `package.json`，另外 8 个技能共 15 个包全是"用了但没声明"（白蹭 app 的根 `node_modules`）。⇒ 迁移前先补 manifest，否则 deps 清单是猜的。反向也要清：根 32 个依赖里 17 个技能不用（`xlsx` 技能其实用 `exceljs`+`hyperformula`；`numpy` 是桩包）。
+- **安装动作在维护侧**：可联网、可重试、可失败；产物原子切版本。执行容器侧**只读挂载**，永不 `pip install` / `npm install`。
+
+---
+
+## 5. 执行接口契约
+
+### 5.1 请求（app → exec-agent，仅内部网络 + 短期令牌）
+
+```jsonc
+{
+  "requestId": "req_...",          // 幂等键
+  "userId": "mn...",               // app 侧用户 ID
+  "execUser": "u2007",             // 映射表给出的 Linux 用户名（app 维护）
+  "cwd": "/app/data/work/mn.../mnabc",   // 绝对路径，必须在 work/<userId> 下
+  "kind": "node|python|shell",
+  "entry": "/app/data/skills/pdf/index.js",  // 或 code
+  "code": null,
+  "args": ["..."],                 // 只放非敏感参数
+  "stdin": "...",                  // 敏感参数（密码/密钥）走这里
+  "env": { "SKILL_UNIFUNCS_API_KEY": "..." },  // 按次注入，绝不容器级
+  "timeoutMs": 60000,
+  "outputLimitBytes": 1048576,
+  "allowedSkillIds": ["..."],      // 装配结果，由 exec-agent 转成只读可见集合
+  "network": { "mode": "allowlist|none" }
 }
 ```
 
-### 3.3 权限配置计算
+### 5.2 响应（形状对齐现状，减少调用方改动）
 
-```javascript
-// 用户角色配置
-const USER_ROLE_CONFIGS = {
-  guest: {
-    maxSkillLevel: 1,
-    maxMemory: 256,
-    maxProcesses: 20,
-    blacklist: ['.env', '*.key', '*.pem'],
-    maxSandboxes: 3,
-  },
-  user: {
-    maxSkillLevel: 2,
-    maxMemory: 512,
-    maxProcesses: 50,
-    blacklist: ['.env', '*.key', '*.pem'],
-    maxSandboxes: 5,
-  },
-  power_user: {
-    maxSkillLevel: 3,
-    maxMemory: 1024,
-    maxProcesses: 100,
-    blacklist: ['.env'],
-    maxSandboxes: 10,
-  },
-  admin: {
-    maxSkillLevel: 4,
-    maxMemory: 2048,
-    maxProcesses: 200,
-    blacklist: [],
-    maxSandboxes: 20,
-  },
-};
-
-// 专家角色配置
-const EXPERT_ROLE_CONFIGS = {
-  dialog: {
-    visibility: 'user',
-    readonlyPatterns: ['/skills'],
-    readwritePatterns: ['/work/{userId}/'],
-    maxMemory: 512,
-    maxProcesses: 50,
-    timeout: 60,
-  },
-  analyst: {
-    visibility: 'internal',
-    readonlyPatterns: [
-      '/skills',
-      '/work/{userId}/{taskId}/00-requirements/',
-    ],
-    readwritePatterns: [
-      '/work/{userId}/{taskId}/01-analysis/',
-    ],
-    maxMemory: 256,
-    maxProcesses: 30,
-    timeout: 30,
-  },
-  worker: {
-    visibility: 'internal',
-    readonlyPatterns: [
-      '/skills',
-      '/work/{userId}/{taskId}/00-requirements/',
-      '/work/{userId}/{taskId}/01-analysis/',
-    ],
-    readwritePatterns: [
-      '/work/{userId}/{taskId}/02-process/',
-    ],
-    maxMemory: 512,
-    maxProcesses: 50,
-    timeout: 60,
-  },
-  reviewer: {
-    visibility: 'internal',
-    readonlyPatterns: [
-      '/skills',
-      '/work/{userId}/{taskId}/',
-    ],
-    readwritePatterns: [
-      '/work/{userId}/{taskId}/03-review/',
-    ],
-    maxMemory: 256,
-    maxProcesses: 20,
-    timeout: 30,
-  },
-};
-```
-
----
-
-## 4. 平台实现
-
-### 4.0 本地开发环境（轻量级沙箱）
-
-本地开发环境使用轻量级沙箱方案，生产环境使用 OpenSandbox 提供更强大的隔离支持。两套方案并行，默认使用本地方案。
-
-| 环境 | Node.js 沙箱 | Python 沙箱 |
-|------|-------------|-------------|
-| 本地开发 | vm 模块 | subprocess + chdir + 危险函数黑名单 |
-| 服务端部署 | OpenSandbox | OpenSandbox |
-
-#### 4.0.1 Node.js 本地沙箱
-
-使用 Node.js 内置的 `vm` 模块实现隔离：
-
-```javascript
-// 使用 vm.createContext 创建隔离上下文
-vm.createContext(context);
-
-// 使用 vm.runInContext 执行代码，设置超时
-vm.runInContext(code, context, {
-  timeout: 10000, // 10秒超时
-  displayErrors: true,
-});
-```
-
-**安全措施**：
-- 模块白名单：只允许加载特定模块
-- 禁止相对路径引用
-- 提供受限的 process 对象（只暴露 env 和 cwd）
-- 禁止访问 global, __dirname, __filename
-
-#### 4.0.2 Python 本地沙箱
-
-使用 subprocess 隔离进程，通过 Python 包装器禁止危险函数：
-
-```javascript
-// 使用 spawn 执行 Python
-const pythonProcess = spawn('python', ['-c', sandboxWrapper], {
-  cwd: skillPath,  // chdir 到技能目录
-  env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
-  stdio: ['pipe', 'pipe', 'pipe'],
-});
-```
-
-**Python 危险函数黑名单**：
-- `os.system`, `os.spawn*`, `os.exec*`, `os.popen`
-- `subprocess.*`（禁止导入）
-- `eval()`, `exec()`
-
-**实现方式**：
-```python
-# 通过限制 __builtins__ 来禁止危险函数
-_BLACKLIST = {
-    'system', 'spawn', 'spawnl', 'spawnle', 'spawnlp', 'spawnlpe', 
-    'spawnv', 'spawnve', 'spawnvp', 'spawnvpe',
-    'exec', 'execl', 'execle', 'execlp', 'execlpe',
-    'execv', 'execve', 'execvp', 'execvpe',
-    'popen', 'fdopen',
-}
-
-# 限制 os 模块的危险函数
-class _RestrictedOS:
-    def __getattr__(self, name):
-        if name in _BLACKLIST:
-            raise PermissionError(f"Function os.{name} is not allowed in sandbox")
-        return getattr(_original_os, name)
-
-# 禁止导入 subprocess 模块
-def _restricted_import(name, *args, **kwargs):
-    if name == 'subprocess' or name.startswith('subprocess.'):
-        raise PermissionError("Import subprocess is not allowed in sandbox")
-    return _original_import(name, *args, **kwargs)
-```
-
-**超时控制**：默认 30 秒超时
-
-#### 4.0.3 入口文件检测
-
-skill-runner 自动检测技能入口文件类型：
-
-| 入口文件 | 执行器 | 语言 |
-|----------|--------|------|
-| `index.js` | Node.js vm | JavaScript |
-| `index.py` | Python subprocess | Python |
-
-检测优先级：`index.js` > `index.py`
-
----
-
-### 4.1 OpenSandbox 实现（生产环境推荐）
-
-> **更新（2026-03-01）**：推荐使用 **OpenSandbox** 作为生产环境统一沙箱方案。
-> - 跨平台支持（Linux/Windows/macOS 通过 Docker）
-> - 提供多语言 SDK（JavaScript/TypeScript 原生支持）
-> - 内置 Code Interpreter，完美适配技能执行场景
->
-> 详见：[Skill Runner 多语言支持](../../core/tasks/2026-03-01-skill-runner-multi-language/README.md)
-
-```javascript
-import { Sandbox } from "@alibaba-group/opensandbox";
-import { CodeInterpreter, SupportedLanguages } from "@alibaba-group/opensandbox-code-interpreter";
-
-class OpenSandboxExecutor {
-  constructor(config) {
-    this.config = config;
-    this.sandbox = null;
-    this.codeInterpreter = null;
-  }
-
-  async create(sandboxName, config) {
-    // 创建 OpenSandbox 沙箱
-    this.sandbox = await Sandbox.create({
-      connectionConfig: this.config.connectionConfig,
-      image: "opensandbox/code-interpreter:v1.0.1",
-      entrypoint: ["/opt/opensandbox/code-interpreter.sh"],
-      env: {
-        PYTHON_VERSION: "3.11",
-        NODE_VERSION: "20",
-      },
-      timeoutSeconds: config.timeout * 60,
-      // 资源限制
-      resource: {
-        cpu: "1",
-        memory: `${config.maxMemory}Mi`,
-      },
-    });
-
-    this.codeInterpreter = await CodeInterpreter.create(this.sandbox);
-    
-    return { sandboxName, created: true };
-  }
-
-  async execute(sandboxName, command, options = {}) {
-    // 使用 Code Interpreter 执行代码
-    const result = await this.codeInterpreter.codes.run(command, {
-      language: options.language || SupportedLanguages.PYTHON,
-    });
-    
-    return {
-      success: result.result?.length > 0,
-      stdout: result.logs.stdout.map(m => m.text).join('\n'),
-      stderr: result.logs.stderr.map(m => m.text).join('\n'),
-      data: result.result?.[0]?.text,
-    };
-  }
-
-  async writeFile(path, content) {
-    await this.sandbox.files.writeFiles([
-      { path, data: content, mode: 644 }
-    ]);
-  }
-
-  async readFile(path) {
-    return await this.sandbox.files.readFile(path);
-  }
-
-  async destroy(sandboxName) {
-    if (this.sandbox) {
-      await this.sandbox.kill();
-      await this.sandbox.close();
-      this.sandbox = null;
-      this.codeInterpreter = null;
-    }
-  }
+```jsonc
+{
+  "success": true,
+  "stdout": "...", "stderr": "...", "exitCode": 0,
+  "durationMs": 1234, "truncated": false,
+  "script_path": "/app/data/skills/pdf/index.js",
+  "working_directory": "/app/data/work/mn.../mnabc",
+  "resource": { "maxRssBytes": 0, "cpuMs": 0 }
 }
 ```
 
-**OpenSandbox 优势**：
-- ✅ 跨平台一致（Docker 运行时）
-- ✅ 多语言 SDK（JavaScript/TypeScript 原生支持）
-- ✅ 内置 Code Interpreter（支持 Python, Node.js, Java, Go）
-- ✅ 生产级方案（阿里巴巴内部使用）
-- ✅ Apache 2.0 开源协议
+`script_path` / `working_directory` 与今天 `lib/tool-manager.js` 的返回字段同名同义 ⇒ 上层不需要改消费逻辑。
 
-**部署要求**：
-- 需要部署 OpenSandbox Server（Docker 或 Kubernetes）
-- Core Service 通过 SDK 连接 OpenSandbox API
+### 5.3 认证
+
+- 执行容器**不校验用户 JWT**（它没有 `JWT_SECRET`）。它校验的是 app 签发的**短期令牌**（HMAC，TTL ≤ 5min，绑定 `requestId`），密钥只在 app 与 exec-agent 之间共享。
+- 反向回调（执行结果要调 app 内部 API）一律走 app 签发的**一次性票据**，不复用用户 token。
 
 ---
 
-### 4.2 Firejail 实现（Linux 备选）
+## 6. 计量、预算、限额
 
-```javascript
-class FirejailExecutor {
-  async create(sandboxName, config) {
-    // Firejail 不需要显式创建沙箱
-    // 只需要记录配置，执行时使用
-    return { sandboxName, created: true };
-  }
+三层，按"能不能机械判定"分工：
 
-  async execute(sandboxName, command, options = {}) {
-    const args = [
-      `--name=${sandboxName}`,
-      '--quiet',
-    ];
+| 层 | 手段 | 挡住什么 | 判据 |
+|---|---|---|---|
+| 单文件 / 内存 / 进程数 | `RLIMIT_FSIZE` / `RLIMIT_AS` / `RLIMIT_NPROC`（`/etc/security/limits.d/*.conf` + PAM，或执行前 `setrlimit`） | 单个大文件、内存炸弹、fork 炸弹 | 已实测：`ulimit -f 100` 后写 20MB 被内核杀；`ulimit -v 200000` 后分配 500MB 报 `MemoryError` |
+| 工作区总量 | 主程序定期 `du` 计量 + 预算表 + **执行前预检拒绝** | 长期占用 | `du -sb data` 现 181MB / 12ms ⇒ 计量成本可忽略 |
+| 内核配额（per-uid） | `prjquota`/`usrquota` | 精确硬配额 | **押后**：本机 `ext4` 挂载选项无 quota，NAS 文件系统能力未知（见 §9 待决 3） |
 
-    // 添加只读目录
-    for (const dir of config.readonlyDirs) {
-      args.push(`--read-only=${dir}`);
-    }
+**表（需 Eric 批准后才加，按项目红线不得擅改）**：
 
-    // 添加读写目录
-    for (const dir of config.readwriteDirs) {
-      args.push(`--whitelist=${dir}`);
-    }
+- `user_storage_usage(user_id, workspace_bytes, cache_bytes, tmp_bytes, measured_at)`
+- `user_storage_budget(user_id, bytes, set_by, reason, updated_at)`
 
-    // 添加黑名单
-    for (const item of config.blacklist) {
-      args.push(`--blacklist=${item}`);
-    }
-
-    // 资源限制
-    args.push(`--rlimit-as=${config.maxMemory}M`);
-    args.push(`--rlimit-nproc=${config.maxProcesses}`);
-
-    args.push('--', 'sh', '-c', command);
-
-    return this.spawn(args, options);
-  }
-
-  async join(sandboxName, command, options = {}) {
-    // 加入已存在的沙箱执行命令
-    const args = [
-      `--join=${sandboxName}`,
-      '--quiet',
-      '--', 'sh', '-c', command,
-    ];
-    return this.spawn(args, options);
-  }
-
-  async destroy(sandboxName) {
-    // 终止沙箱内所有进程
-    await exec(`firejail --shutdown=${sandboxName}`);
-  }
-}
-```
-
-### 4.3 Sandboxie 实现
-
-```javascript
-class SandboxieExecutor {
-  async create(sandboxName, config) {
-    // 创建 Sandboxie 配置节
-    const iniContent = this.buildIniContent(sandboxName, config);
-    await this.applyConfig(sandboxName, iniContent);
-    return { sandboxName, created: true };
-  }
-
-  buildIniContent(sandboxName, config) {
-    let content = `[${sandboxName}]\n`;
-    
-    // 读写目录
-    for (const dir of config.readwriteDirs) {
-      content += `OpenFilePath=${dir}\n`;
-    }
-    
-    // 只读目录
-    for (const dir of config.readonlyDirs) {
-      content += `ReadFilePath=${dir}\n`;
-    }
-    
-    // 黑名单
-    for (const item of config.blacklist) {
-      content += `ClosedFilePath=${item}\n`;
-    }
-    
-    content += 'Enabled=y\n';
-    
-    return content;
-  }
-
-  async execute(sandboxName, command, options = {}) {
-    const args = [
-      `/box:${sandboxName}`,
-      '/nosbiectrl',
-      'cmd.exe', '/c', command,
-    ];
-    
-    return this.spawn(this.startExe, args, options);
-  }
-
-  async destroy(sandboxName) {
-    await exec(`"${this.sbieCtrl}" /delete_sandbox:${sandboxName}`);
-  }
-}
-```
+**可见性要求**：预算拒绝必须对用户可见（前端明确提示"空间已满"），不能退化成"工具莫名失败"。
 
 ---
 
-## 5. 与 ChatService 集成
+## 7. 网络
 
-### 5.1 用户对话流程
+初版**容器级**策略（够用，且是 `open-terminal` 已跑通的形态）：
 
-```javascript
-class ChatService {
-  async handleMessage(userId, expertId, message) {
-    // 1. 获取或创建用户对话沙箱
-    const sandbox = await sandboxPool.acquire(userId, 'dialog');
-    
-    // 2. 执行对话（LLM 调用不需要沙箱，只有工具调用需要）
-    const response = await this.callLLM(expertId, message, {
-      toolExecutor: async (toolName, params) => {
-        // 在沙箱中执行工具
-        return sandboxPool.executeInSandbox(sandbox.id, async () => {
-          return this.executeTool(toolName, params, { userId, sandbox });
-        });
-      }
-    });
-    
-    // 3. 对话结束后释放沙箱（标记闲置）
-    // 注意：不立即销毁，等待复用或超时回收
-    await sandboxPool.release(sandbox.id);
-    
-    return response;
-  }
-}
-```
+- 域名白名单（`dnsmasq` 解析白名单 + `ipset` + `iptables OUTPUT`），启动后 drop `CAP_NET_ADMIN`；
+- 明确记录非 HTTP 流量口径：UDP/DoT、`git+ssh`（22 端口）、包管理器（pip/npm）是否放行，逐条写清而不是"默认全断"。
 
-### 5.2 Task 执行流程
-
-```javascript
-class TaskOrchestrator {
-  async runTaskPhase(taskId, phase) {
-    const task = await this.getTask(taskId);
-    const userId = task.created_by;
-    
-    // 根据阶段确定专家角色
-    const expertRole = this.getExpertRoleForPhase(phase);
-    
-    // 获取沙箱
-    const sandbox = await sandboxPool.acquire(userId, expertRole, taskId);
-    
-    // 创建执行记录
-    const execution = await this.createExecution(sandbox.id, taskId, expertRole, phase);
-    
-    // 启动专家
-    await this.startExpert(sandbox, execution);
-    
-    return execution;
-  }
-
-  async tick() {
-    // 定期执行
-    const activeExecutions = await this.getActiveExecutions();
-    
-    for (const exec of activeExecutions) {
-      // 读取状态文件
-      const status = await this.readStatusFile(exec.task_id);
-      
-      switch (status.state) {
-        case 'waiting_input':
-          await this.provideInput(exec, status.waiting_for);
-          break;
-        case 'completed':
-          await this.advancePhase(exec.task_id);
-          await sandboxPool.release(exec.sandbox_id);
-          break;
-        case 'blocked':
-          await this.handleBlocked(exec, status.block_reason);
-          break;
-        case 'failed':
-          await this.handleFailed(exec, status.error);
-          await sandboxPool.release(exec.sandbox_id);
-          break;
-      }
-    }
-    
-    // 回收闲置沙箱
-    await sandboxPool.reclaimIdle();
-  }
-}
-```
+per-user 网络隔离是**已知未解**：需要 `iptables -m owner --uid-owner` 或"uid → 出口代理凭据"绑定；纯 `HTTP_PROXY` 只是软边界（进程可以直接不走代理）。⇒ 单列一张单，不在本设计内假装解决。
 
 ---
 
-## 6. 数据库设计
+## 8. 失败模式与验收判据
 
-### 6.1 sandboxes 表
-
-```sql
-CREATE TABLE sandboxes (
-    id VARCHAR(64) PRIMARY KEY COMMENT '沙箱ID',
-    user_id VARCHAR(64) NOT NULL COMMENT '所属用户',
-    task_id VARCHAR(100) COMMENT '关联的Task',
-    expert_role VARCHAR(32) NOT NULL COMMENT '专家角色',
-    
-    status ENUM('creating', 'active', 'idle', 'destroying', 'destroyed') 
-        DEFAULT 'creating',
-    
-    sandbox_type VARCHAR(20) NOT NULL COMMENT 'firejail/sandboxie/process',
-    sandbox_name VARCHAR(100) COMMENT '平台沙箱名称',
-    
-    config_json TEXT COMMENT '权限配置JSON',
-    
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    last_used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    idle_since TIMESTAMP NULL,
-    
-    INDEX idx_user (user_id),
-    INDEX idx_task (task_id),
-    INDEX idx_status (status)
-) COMMENT '沙箱注册表';
-```
-
-### 6.2 expert_role_defs 表
-
-```sql
-CREATE TABLE expert_role_defs (
-    id VARCHAR(32) PRIMARY KEY COMMENT 'dialog/analyst/worker/reviewer',
-    name VARCHAR(100) NOT NULL,
-    description TEXT,
-    visibility ENUM('user', 'internal', 'admin') NOT NULL DEFAULT 'user',
-    
-    readonly_patterns TEXT COMMENT '只读目录模式JSON',
-    readwrite_patterns TEXT COMMENT '读写目录模式JSON',
-    
-    max_memory_mb INT DEFAULT 512,
-    max_processes INT DEFAULT 50,
-    timeout_minutes INT DEFAULT 30,
-    
-    is_active BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-) COMMENT '专家角色定义';
-
--- 初始数据
-INSERT INTO expert_role_defs (id, name, visibility, readonly_patterns, readwrite_patterns) VALUES
-('dialog', '对话专家', 'user', 
- '["/skills"]',
- '["/work/{userId}/"]'),
-('analyst', '分析师', 'internal',
- '["/skills", "/work/{userId}/{taskId}/00-requirements/"]',
- '["/work/{userId}/{taskId}/01-analysis/"]'),
-('worker', '执行者', 'internal',
- '["/skills", "/work/{userId}/{taskId}/00-requirements/", "/work/{userId}/{taskId}/01-analysis/"]',
- '["/work/{userId}/{taskId}/02-process/"]'),
-('reviewer', '审核员', 'internal',
- '["/skills", "/work/{userId}/{taskId}/"]',
- '["/work/{userId}/{taskId}/03-review/"]');
-```
+| 判据 | 怎么验 |
+|---|---|
+| 执行容器里没有平台凭据 | `docker exec touwaka-exec env` 无 `DB_PASSWORD`/`JWT_SECRET`；`curl` 直连 DB 失败 |
+| 用户之间读不到对方工作区 | 以 `u2007` 身份 `cat /app/data/work/<别的 userId>/x` → `Permission denied` |
+| 技能只读 | 容器内 `touch /app/data/skills/x` → `Read-only file system`；技能执行正常 |
+| 改内容不重启即生效 | 改技能 → 切 `active.json` → 下一次执行用新版，容器未重启 |
+| 单文件/内存超限 | 写超限文件被内核拒绝；分配超限内存报 `MemoryError`，错误对用户可见 |
+| 预算拒绝可见 | 超预算后执行前被拒，前端有明确提示 |
+| 现有返回协议不变 | 上层调用方不改代码即拿到 `{stdout, stderr, exitCode, duration, script_path, working_directory}` |
 
 ---
 
-## 7. 变更记录
+## 9. 已定的五项取舍（2026-11-30 拍板）
 
-| 日期 | 变更内容 |
-|------|----------|
-| 2026-03-02 | 添加本地开发环境轻量级沙箱方案（Node.js vm + Python subprocess） |
-| 2026-03-01 | 初始版本：两层角色模型、沙箱池管理、平台实现 |
-| 2026-03-01 | 新增 OpenSandbox 实现（推荐方案），支持跨平台沙箱隔离 |
+| # | 问题 | **决定** | 落地要点 |
+|---|---|---|---|
+| 1 | 技能源码可读面 | **一份全局快照，全体可读** | 装配（能不能调用）仍由 `expert_skills` 管；可读≠可调。等真出现"某技能源码不给全体看"的事实，再上按密级两份（成本 2×，机制不变） |
+| 2 | app 是否降权 | **先保持 root**（迁移期不叠加风险） | 工作区权限按 §3 直接 `chown <uid>:2770`；app 以 root 读写不受影响。降权单列，前置是"共享组 + `2775` + `umask 0002`" |
+| 3 | NAS per-uid 配额 | **押后** | 先用 §6 的三层组合（rlimit / `du` + 预算表 + 预检拒绝）。押后**不押版本号**，判据是：宿主 `mount` 输出显示 `prjquota`/`usrquota` 或文件系统为 Btrfs 且配额可用 |
+| 4 | 平台数据进沙箱方式 | **直接 `ro` 挂**（`kb-images`、`attachments`） | 挂载表按 §3 执行；若将来出现"某类文件不该被用户代码读到"，改成经内部 API 取，判据是那条需求存在 |
+| 5 | per-user 网络 | **初版容器级白名单** | 按 §7 落地；per-user 隔离单开一单（`xt_owner --uid-owner` 或 uid→出口代理），**不在本设计内假装解决** |
+
+**记录口径**：以上五项一旦实现，任何改动都要回到本表更新「决定」列并写清触发条件——不允许以"临时放宽"的形式漂移。
 
 ---
 
-## 8. 相关文档
+## 10. 被否决的方案（连同否决理由，避免重走）
 
-- [专家编排设计](./expert-orchestration.md)
-- [Task Layer 设计](./task-layer-design.md)
-- [技能权限设计](./tool-permission-design.md)
+| 方案 | 否决理由 |
+|---|---|
+| **OpenSandbox**（`@alibaba-group/opensandbox`） | 它的强项是 lifecycle / volume / egress / resource limits，但**边界粒度是"沙箱=容器"**；单容器内 per-user 配额与网络身份需自研。与 §1 的形态选择直接冲突 |
+| **每用户一容器**（`erix-station` 形态） | 见 §1：NAS 单宿主资源与运维成本不划算 |
+| **`open-terminal` 直接用** | 它解决"单容器多用户 workspace"，但：`slim`/`alpine` 镜像**没有多用户模式**；`sanitize_username()` 用 `cleaned[:8]` 截断（touwaka 用户 ID 前 8 位会撞）；家目录为根而 touwaka 用绝对工作区路径；egress 是容器级不是 per-user；其 `SECURITY.md` 明说多用户模式**不是安全边界** |
+| **技能烘进镜像** | 违反 §0 不变量 3；erix-station #946 已因同类问题退役 `COPY skills`（`runner/Dockerfile:147-150`）。内容是可变的，镜像只放"换了要重测整个平台"的东西（解释器、系统库、工具链） |
+| **技能依赖靠启动时 `pip install`** | 已在 #1317 踩过：产物与标记不同生命周期，重建后永久跳过安装 |
+| **用 app 容器自身当沙箱** | app 是 root 且 env 有平台凭据 |
+| **语言层软沙箱（现状 `vm` + 路径限制）** | 不是安全边界，且 `child_process` 白名单挡不住真实逃逸 |
+
+---
+
+## 11. 实施顺序（每步都可独立验收）
+
+1. **宿主侧开户器**：`user_id → exec_username → uid` 映射表（禁止 `cleaned[:8]` 式截断）；工作区 `chown` + `2770`。
+2. **`touwaka-exec` 镜像**：解释器 + 系统库 + `limits.d`，**不含技能**。
+3. **exec-agent**：短期令牌、按 uid 降权、`stdin`/per-invocation env 注入、输出截断、`script_path` 兼容返回。
+4. **快照器 + deps-store**（主程序侧）：原子写 + 内容哈希 + `active.json` + 清单恒定形状；先补 15 个未声明依赖的 manifest。
+5. **执行路径切换**：`skill-runner` / `tool-manager` 增加 `exec` 后端，保留 `process` 后端可回退（灰度：按用户/按技能开关）。
+6. **计量与预算 UI**：`du` 扫描 + 预算表 + 预检拒绝 + 用户自助页 / 管理员页。
+7. **网络白名单**：容器级域名白名单 + 非 HTTP 口径落地。
+8. **per-user 网络**（独立单，非阻塞）。
+
+前四步不需要改动任何业务调用方；第 5 步才是真正的切换点。
