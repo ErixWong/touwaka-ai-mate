@@ -26,7 +26,7 @@ for (const method of ["info", "warn", "error", "debug"]) {
 
 import { openTestDatabase, DEFAULT_CREDS_PATH } from "../helpers/test-db-guard.mjs";
 import { createTouwakaTranscriptStore } from "../../lib/llm-kit-adapters/transcript-store.js";
-import { projectTranscriptForDisplay } from "erix-agent";
+import { projectTranscriptForDisplay } from "../helpers/erix-display-projection.mjs";
 
 // issue #1167：目标库必须是测试库。openTestDatabase() 内部先跑硬断言
 //（tests/helpers/test-db-guard.mjs），白名单（llm_kit_test）不命中就在**建连接之前**抛错终止，
