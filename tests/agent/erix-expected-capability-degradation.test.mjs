@@ -90,30 +90,30 @@ function runOutcomeEvent(overrides = {}) {
 
 // ── ① 清单内 3 个方法：DEBUG + 计数，零 WARN ───────────────────────────────────
 
-test('清单内三个方法（markRunState/saveRunState/saveRunSnapshot）⇒ DEBUG + 计数，一条 WARN 都不打', () => {
+test('清单内四个方法（markRunState/saveRunState/appendRecoveryRow/clearRecoveryRows）⇒ DEBUG + 计数，一条 WARN 都不打', () => {
   const { entries, logger } = createRecordingLogger();
   const onEvent = createErixEventHandler({ request_id: 'req_1249_expected', logger });
 
-  // 现网每 run 的真实三条（引擎每方法一条，Set 去重）。
-  for (const method of ['markRunState', 'saveRunState', 'saveRunSnapshot']) {
+  // issue #1323（erix 0.39）：每 run 的真实清单是这四个写端口（`saveRunSnapshot` 0.33 已退役）。
+  for (const method of ['markRunState', 'saveRunState', 'appendRecoveryRow', 'clearRecoveryRows']) {
     onEvent(degradedEvent(method));
   }
   // 同方法再来一次：计数必须涨（「每 run 一条」这条推理被打破时的早期信号）。
   onEvent(degradedEvent('saveRunState'));
 
-  assert.equal(entries.length, 4);
-  assert.deepEqual(entries.map(({ level }) => level), Array(4).fill('debug'));
+  assert.equal(entries.length, 5);
+  assert.deepEqual(entries.map(({ level }) => level), Array(5).fill('debug'));
   // 关键：一条 WARN 都没有——降噪的全部意义在这里。
   assert.equal(entries.filter(({ level }) => level === 'warn').length, 0);
   assert.equal(entries.filter(({ level }) => level === 'error').length, 0);
 
   assert.deepEqual(
     entries.map(({ fields }) => fields.method),
-    ['markRunState', 'saveRunState', 'saveRunSnapshot', 'saveRunState'],
+    ['markRunState', 'saveRunState', 'appendRecoveryRow', 'clearRecoveryRows', 'saveRunState'],
   );
   assert.deepEqual(
     entries.map(({ fields }) => fields.count),
-    [1, 1, 1, 2],
+    [1, 1, 1, 1, 2],
   );
   for (const { fields } of entries) {
     assert.equal(fields.event, 'erix.persistence_capability_degraded_expected');
@@ -211,7 +211,7 @@ test('清单常量与实现一致（createErixStore 真实现了某个方法 / �
   // (a) 钉死清单内容：增删都要**刻意改这里**（否则清单会悄悄膨胀成「藏 bug 的地方」）。
   assert.deepEqual(
     [...EXPECTED_UNIMPLEMENTED_CAPABILITIES].sort(),
-    ['markRunState', 'saveRunSnapshot', 'saveRunState'],
+    ['appendRecoveryRow', 'clearRecoveryRows', 'markRunState', 'saveRunState'],
   );
 
   // (b) 反向一致：清单里每个方法，宿主 store **必须真的没有**。
@@ -240,20 +240,25 @@ test('清单常量与实现一致（createErixStore 真实现了某个方法 / �
     ...[...engineSources.matchAll(/notifyCapabilitySkipped(?:\?\.)?\("([A-Za-z_]+)"/g)]
       .map(([, method]) => method),
   ]);
-  // 前提自检：引擎里确实能扫出这 6 个取值（3 个写端口 + 2 个 resume loader + 1 个必需面）。
+  // 前提自检：引擎里确实能扫出这 6 个取值（4 个写端口 + 1 个 resume loader + 1 个必需面）。
   // 引擎升级后这条会先红——那是**有意的**：取值表变了就该回来看清单。
+  // issue #1323（erix 0.39 实测）：0.33 #838 退役了 run snapshot（`saveRunSnapshot` /
+  // `loadLatestRunSnapshot` 已不在源码里），新增了 #769 的两个 recovery 写端口
+  // （`appendRecoveryRow` / `clearRecoveryRows`）⇒ 6 个取值为下面这组。
   assert.deepEqual(
     [...engineMethods].sort(),
-    ['appendRound', 'loadLatestRunSnapshot', 'loadRunState', 'markRunState', 'saveRunSnapshot', 'saveRunState'],
+    ['appendRecoveryRow', 'appendRound', 'clearRecoveryRows', 'loadRunState', 'markRunState', 'saveRunState'],
   );
   for (const method of EXPECTED_UNIMPLEMENTED_CAPABILITIES) {
     assert.equal(engineMethods.has(method), true, `引擎里没有 ${method} 的发射点，清单写错了`);
   }
 
-  // (d) 两个 resume loader **刻意不进清单**（它们只在 resume 路径发；未接 resume ⇒ 恒不发）。
+  // (d) resume loader **刻意不进清单**（它只在 resume 路径发；未接 resume ⇒ 恒不发）。
   // 一旦有人接了 resume 却忘了实现 loader，我们要的是 WARN 而不是静默——所以这里钉住「不在清单里」。
   assert.equal(EXPECTED_UNIMPLEMENTED_CAPABILITIES.has('loadRunState'), false);
-  assert.equal(EXPECTED_UNIMPLEMENTED_CAPABILITIES.has('loadLatestRunSnapshot'), false);
+  // 已退役的 run snapshot 两个名字也不得回流进清单（回到 0.33 之前的事实）。
+  assert.equal(EXPECTED_UNIMPLEMENTED_CAPABILITIES.has('saveRunSnapshot'), false);
+  assert.equal(engineMethods.has('saveRunSnapshot'), false, 'erix 0.39 已退役 saveRunSnapshot（#838）');
 
   // (e) 与 #1255 两张表不相交：清单装的是 `method` 名，另两张装的是事件 `type`。
   for (const method of EXPECTED_UNIMPLEMENTED_CAPABILITIES) {
@@ -275,15 +280,16 @@ test('降噪不影响同一次 run 里其他事件：同窗口 erix.run_outcome 
   const { entries, logger } = createRecordingLogger();
   const onEvent = createErixEventHandler({ request_id: 'req_1249_run', logger });
 
-  // 一次 run 的真实事件序：三条预期降级 → run 终局。
+  // 一次 run 的真实事件序：四条预期降级（0.39 的四个写端口）→ run 终局。
   onEvent(degradedEvent('markRunState'));
   onEvent(degradedEvent('saveRunState'));
-  onEvent(degradedEvent('saveRunSnapshot'));
+  onEvent(degradedEvent('appendRecoveryRow'));
+  onEvent(degradedEvent('clearRecoveryRows'));
   onEvent(runOutcomeEvent());
 
   assert.deepEqual(
     entries.map(({ level }) => level),
-    ['debug', 'debug', 'debug', 'info'],
+    ['debug', 'debug', 'debug', 'debug', 'info'],
   );
   const outcome = entries.at(-1);
   assert.equal(outcome.fields.event, 'erix.run_outcome');

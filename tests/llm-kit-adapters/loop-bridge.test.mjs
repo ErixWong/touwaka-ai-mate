@@ -56,16 +56,17 @@ function createFakeProvider(responses) {
 }
 
 function createRecordingStore() {
-  // erix 0.12.0（#78 capability 分级）：snapshot 新名为 saveRunSnapshot，
-  // checkpoint 旧名为兼容回退；这里实现全量面供调用观测。
+  // erix 0.12.0（#78 capability 分级）的全量面 + issue #1323（0.39）：
+  // `saveRunSnapshot` / `loadLatestRunSnapshot` 已随 0.33 #838 退役，不再实现也不观测；
+  // 新增 #769 的两个 recovery 写端口（`appendRecoveryRow` / `clearRecoveryRows`）。
   const calls = {
     appendRound: [],
     load: [],
-    saveRunSnapshot: [],
-    loadLatestRunSnapshot: [],
     saveRunState: [],
     loadRunState: [],
     markRunState: [],
+    appendRecoveryRow: [],
+    clearRecoveryRows: [],
   };
   const record = (bucket, fn) => async (...args) => {
     calls[bucket].push(args);
@@ -76,11 +77,11 @@ function createRecordingStore() {
     store: {
       appendRound: record("appendRound", async () => {}),
       load: record("load", async () => []),
-      saveRunSnapshot: record("saveRunSnapshot", async () => {}),
-      loadLatestRunSnapshot: record("loadLatestRunSnapshot", async () => undefined),
       saveRunState: record("saveRunState", async () => {}),
       loadRunState: record("loadRunState", async () => undefined),
       markRunState: record("markRunState", async () => {}),
+      appendRecoveryRow: record("appendRecoveryRow", async () => {}),
+      clearRecoveryRows: record("clearRecoveryRows", async () => {}),
     },
   };
 }
@@ -137,12 +138,14 @@ test("persistence capability degradation is a non-failure diagnostic (expected c
   onEvent({
     type: "persistence_capability_degraded",
     runId: "run-capability",
-    method: "saveRunSnapshot",
+    // issue #1323（erix 0.39）：`saveRunSnapshot` 已随 0.33 #838 退役；改用清单里现在的
+    // recovery 写端口（`appendRecoveryRow`）来钉同一条语义。
+    method: "appendRecoveryRow",
     payload: "not for logging",
   });
 
   assert.equal(entries.length, 1);
-  // issue #1249（Eric 裁定 B）：`saveRunSnapshot` 是**我们刻意没实现**的可选 capability，
+  // issue #1249（Eric 裁定 B）：`appendRecoveryRow` 是**我们刻意没实现**的可选 capability，
   // 已进 `EXPECTED_UNIMPLEMENTED_CAPABILITIES` ⇒ 降噪为 DEBUG（生产 `LOG_LEVEL=info` ⇒ 不再进日志）。
   // 本格守的是「它**不是失败**」这条语义（不打 error、不出现 failure 字样、不泄漏载荷），
   // 级别断言跟着裁定走：warn → debug。未知 method 仍 WARN 的护栏见
@@ -150,7 +153,7 @@ test("persistence capability degradation is a non-failure diagnostic (expected c
   assert.equal(entries[0].level, "debug");
   assert.notEqual(entries[0].level, "error");
   assert.equal(entries[0].fields.runId, "run-capability");
-  assert.equal(entries[0].fields.method, "saveRunSnapshot");
+  assert.equal(entries[0].fields.method, "appendRecoveryRow");
   assert.doesNotMatch(JSON.stringify(entries), /失败|failure|not for logging/i);
 });
 
@@ -414,11 +417,12 @@ test("builds an erix loop with structured tool execution and canonical results",
   assert.equal(events.at(-1).type, "run_outcome");
 
   assert.ok(store.calls.appendRound.length > 0);
-  assert.ok(store.calls.saveRunSnapshot.length > 0);
+  // issue #1323（0.39）：run snapshot 已退役（#838）；run-state 写端口仍在。
+  assert.ok(store.calls.saveRunState.length > 0);
   assert.ok(store.calls.markRunState.length > 0);
   for (const args of [
     ...store.calls.appendRound,
-    ...store.calls.saveRunSnapshot,
+    ...store.calls.saveRunState,
     ...store.calls.markRunState,
   ]) {
     assert.equal(args[0], "run-bridge-1");
@@ -923,24 +927,25 @@ function budgetFixture(rounds = 5, unitsPerRound = 177) {
   return messages;
 }
 
-test("预算兜底折到够用就停（#643）：超预算 22% 只折最老 1 轮，最新轮与机械摘要都还在", async () => {
+test("折叠只有 fold-llm 一档（#1323）：超预算且 keepRounds < 总轮数 ⇒ 由本次 run 的 provider 摘到落回预算内，最新轮正文仍在", async () => {
   const BUDGET = 12000;
-  const KEEP_ROUNDS = 6;
+  const KEEP_ROUNDS = 2;
   const ROUNDS = 5;
   const initial = budgetFixture(ROUNDS);
   const estimate = estimateMessageTokens(initial);
   // #1253 的教训：夹具自己先证「变化真的会发生」，否则这条用例会空断言成假绿。
   assert.ok(
     estimate > BUDGET,
-    `夹具必须真的超预算（否则兜底不会被触发）：estimate=${estimate} budget=${BUDGET}`,
+    `夹具必须真的超预算（否则折叠不会被触发）：estimate=${estimate} budget=${BUDGET}`,
   );
   assert.ok(
-    ROUNDS <= KEEP_ROUNDS,
-    `可折轮数必须 ≤ keepRounds（这是 #643 的病发条件）：rounds=${ROUNDS} keepRounds=${KEEP_ROUNDS}`,
+    KEEP_ROUNDS < ROUNDS,
+    `keepRounds 必须小于总轮数（可折轮 = ${ROUNDS - KEEP_ROUNDS}）：keepRounds=${KEEP_ROUNDS} rounds=${ROUNDS}`,
   );
 
-  // 本项目 agent-loop 的现网姿势：只给 folding.context 的三个数据成员，**不配 strategy**
-  // （lib/agent/agent-loop.js:1628/1715）⇒ 入口策略是库层 sliding-window、超预算后必走兜底。
+  // issue #1323（erix 0.39）：上游 0.35 #898 删了零 LLM 两档与库层机械兜底（sliding-window），
+  // 现在**只有**内置 fold-llm 一档：摘要器由引擎用本次 run 的 provider 注入。
+  // 所以「#643 预算兜底折到够用就停」那条旧语义已不存在，本格重新钉「折了哪些轮 + 落在哪里」。
   const provider = createFakeProviderWithChat([textResponse("DONE")], [textResponse("收尾")]);
   const options = buildErixRunOptions({
     provider: provider.provider,
@@ -951,7 +956,7 @@ test("预算兜底折到够用就停（#643）：超预算 22% 只折最老 1 �
       input: { messages: initial, wrapup: false },
       run: {
         runId: "run-1276-budget-fit",
-        maxRounds: 4,
+        maxRounds: 1,
         stallDetection: false,
         completion: { maxNoToolRounds: 2 },
         stream: true,
@@ -969,43 +974,78 @@ test("预算兜底折到够用就停（#643）：超预算 22% 只折最老 1 �
   const first = stats[0];
   assert.ok(
     first.tokensBefore > BUDGET,
-    `兜底触发时折叠前必须超预算：tokensBefore=${first.tokensBefore} budget=${BUDGET}`,
+    `折叠前必须超预算：tokensBefore=${first.tokensBefore} budget=${BUDGET}`,
   );
-  // ① 折到够用就停：折后必须真的落回预算内（0.29 也会「落回」，所以这条单独不够）。
+  // ① 折后落回预算内。
   assert.ok(
     first.tokensAfter <= BUDGET,
-    `兜底折完必须落回预算内：tokensAfter=${first.tokensAfter} budget=${BUDGET}`,
+    `折叠后必须落回预算内：tokensAfter=${first.tokensAfter} budget=${BUDGET}`,
   );
-  // ② 关键判据：**不是**「把能折的全折掉」——只折够用的那几轮。
-  assert.ok(
-    first.foldedRounds > 0 && first.foldedRounds < ROUNDS,
-    `必须「折到够用就停」而不是全折：foldedRounds=${first.foldedRounds} / 总轮数=${ROUNDS}`,
+  // ② 只折到 keepRounds 为止（总轮数 - keepRounds），不会把能折的全折掉。
+  assert.equal(
+    first.foldedRounds,
+    ROUNDS - KEEP_ROUNDS,
+    `折的轮数应正好是 ROUNDS - keepRounds（${ROUNDS} - ${KEEP_ROUNDS}）：foldedRounds=${first.foldedRounds}`,
   );
-  // ③ 没被清成极小值（0.29 的现场是 14,692 → 150）：保留下来的内容至少是预算的一半量级。
-  assert.ok(
-    first.tokensAfter > BUDGET / 2,
-    `折后上下文不得被清成极小值：tokensAfter=${first.tokensAfter} 应 > ${BUDGET / 2}`,
-  );
-
-  // ④ 下一轮真正发给模型的 prompt 里，**最新一轮的正文还在**（内容没被清空）。
-  const firstCallBody = JSON.stringify(provider.calls[0]?.messages ?? []);
+  // ③ 账本记的是真正折叠的那一层：0.39 只有 fold-llm。
+  assert.equal(first.strategyName, "fold-llm", "0.39 唯一折叠档是内置 fold-llm");
+  // ④ 摘要真的走了 provider 的非流式面（`chat`）：语义摘要请求就是那一发。
+  assert.ok(provider.chatCalls.length >= 1, `fold-llm 必须向 provider 发摘要请求：chatCalls=${provider.chatCalls.length}`);
+  // ⑤ 下一轮真正发给模型的 prompt 里，**最新一轮的正文还在**（keepRounds=2 保留最后两轮），
+  //    且摘要把被折轮的正文换成了一个块（正文不再逐轮出现）。
+  const firstCallBody = JSON.stringify(provider.calls.at(-1)?.messages ?? []);
   assert.ok(
     firstCallBody.includes("[ROUND5]"),
-    "折叠后最新一轮（ROUND5）的正文必须仍在 prompt 里——0.29 会把整段清成 stub",
+    "折叠后最新一轮（ROUND5）的正文必须仍在 prompt 里",
   );
-  // ⑤ #643 B 档：兜底自己也要产机械摘要（0.29 里模型只拿到任务原文 + 一行通用 stub）。
-  assert.match(
-    firstCallBody,
-    /已折叠/,
-    "兜底这一折必须把机械摘要（「…已折叠」范围句）prepend 进 head，而不是只留 stub",
+  assert.equal(
+    firstCallBody.includes("[ROUND1]"),
+    false,
+    "被折掉的第 1 轮正文不得原样留在 prompt 里（否则等于没折）",
   );
-  assert.match(firstCallBody, /工具足迹/, "机械摘要必须带工具足迹（read_file×N）");
 });
 
-test("折叠账本说真话（#657）：策略折 0 轮时 strategyName 归给真正折叠的兜底层", async () => {
+test("keepRounds 覆盖全部轮次时 0.39 不折（#1323：旧 #643 库层兜底已删除，不会把能折的全折掉）", async () => {
   const BUDGET = 12000;
   const initial = budgetFixture(5);
-  // 注入一个「折 0 轮」的策略对象（名字刻意可区分）：入口选中的是它，真正干活的是兜底。
+  assert.ok(estimateMessageTokens(initial) > BUDGET, "夹具必须真的超预算");
+
+  const provider = createFakeProviderWithChat([textResponse("DONE")], [textResponse("收尾")]);
+  const options = buildErixRunOptions({
+    provider: provider.provider,
+    executeTool: async () => "live tool result",
+    signals: ["DONE"],
+    modelConfig: { context_window_tokens: 200000, max_output_tokens: 4096 },
+    config: {
+      input: { messages: initial, wrapup: false },
+      run: {
+        runId: "run-1276-keep-all",
+        maxRounds: 1,
+        stallDetection: false,
+        completion: { maxNoToolRounds: 2 },
+        stream: true,
+      },
+      folding: {
+        context: { budgetTokens: BUDGET, keepRounds: 6, stripHistoricalImages: true },
+      },
+    },
+  });
+
+  const result = await runToolLoop(options);
+  const first = (result.compactionStats ?? [])[0];
+  // 0.39 的 fold-llm 只能折「超出 keepRounds 的轮」：5 轮 ≤ keepRounds 6 ⇒ 可折轮为 0，
+  // 它不会像 0.29 的库层兜底那样把 5 轮全折掉（旧 #643 的毛病），也不报错。
+  assert.equal(first.foldedRounds, 0, "keepRounds 覆盖全部轮次时不应折任何轮");
+  assert.equal(first.tokensAfter, first.tokensBefore, "不折 ⇒ 上下文逐字不动");
+  assert.equal(first.strategyName, undefined, "没折叠 ⇒ 无 strategyName 归因");
+});
+
+test("折叠账本说真话（#657 / #1323）：宿主注入策略折 0 轮 ⇒ 引擎不再另建库层兜底，账上也就没有假归因", async () => {
+  const BUDGET = 12000;
+  const initial = budgetFixture(5);
+  // 注入一个「折 0 轮」的对象策略（名字刻意可区分）：0.39 下它被原样选中、真被调用，
+  // 但它没折任何轮——上游 0.35 已删库层机械兜底（`createSlidingWindowStrategy`），
+  // 所以不存在「兜底层真的折了却把功劳记给入口策略」这种不实话的空间。
   const noopStrategy = {
     name: "probe-noop",
     async shouldCompact() {
@@ -1045,20 +1085,14 @@ test("折叠账本说真话（#657）：策略折 0 轮时 strategyName 归给�
   const stats = result.compactionStats ?? [];
   assert.ok(stats.length > 0, "夹具必须真的触发折叠（否则归因无从谈起）");
   const first = stats[0];
-  assert.ok(
-    first.foldedRounds > 0,
-    `兜底必须真的折了轮，否则这条断言测不到归因：foldedRounds=${first.foldedRounds}`,
-  );
-  assert.notEqual(
-    first.strategyName,
-    "probe-noop",
-    "0.29 的缺陷：账上把功劳记给「一轮都没折」的入口策略；0.30 必须记真正折叠的那一层",
-  );
+  assert.equal(first.foldedRounds, 0, "注入策略自己声明折 0 轮 ⇒ 账上就应该是 0 轮");
   assert.equal(
     first.strategyName,
-    "sliding-window",
-    "真正折叠的是引擎另建的库层兜底实例（createSlidingWindowStrategy）",
+    undefined,
+    "0 轮折叠不得归给任何策略名（0.39 无库层兜底；sliding-window 两字已随上游删除）",
   );
+  assert.notEqual(first.strategyName, "probe-noop", "没折就不得把功劳记给入口策略");
+  assert.equal(first.tokensAfter, first.tokensBefore, "折 0 轮 ⇒ 上下文逐字不动");
 });
 
 test("引擎侧生效：capabilities.ports.judgeProvider 是 reflection.judge.provider 的能力槽位", async () => {

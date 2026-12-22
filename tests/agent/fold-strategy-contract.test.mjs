@@ -26,8 +26,7 @@ import { runToolLoop } from 'erix-agent';
 
 import { AgentLoop } from '../../lib/agent/agent-loop.js';
 import {
-  DEFAULT_FOLDING_STRATEGY,
-  FOLDING_STRATEGY_ENV,
+  FOLD_SUMMARIZER_TIMEOUT_ENV,
   buildFoldingContext,
 } from '../../lib/agent/folding-strategy.js';
 import { buildErixRunOptions } from '../../lib/llm-kit-adapters/loop-bridge.js';
@@ -178,21 +177,19 @@ async function withEnv(overrides, callback) {
  * 契约层：只用 `buildFoldingContext` 造 `config.folding.context`，provider 走**我们的适配器**。
  * 返回值里带上引擎给的全部事件与结果，供各格断言。
  */
-async function runContractScenario({ strategy, summarizer = 'ok', omitStrategy = false } = {}) {
+async function runContractScenario({ summarizer = 'ok' } = {}) {
   const llmClient = createFakeLLMClient({ summarizer });
   const provider = createTouwakaProvider({
     llmClient,
     resolveModel: async () => ({ model_name: 'test-model' }),
   });
-  // `omitStrategy` = **改造前**（#1277 之前）的 `config.folding.context` 形状：只有三格数据、
-  // 没有 `strategy`。变异自证专用——它必须能把「不再发兜底告警」那条判据变红。
-  const foldingContext = omitStrategy
-    ? { budgetTokens: 300, keepRounds: 1, stripHistoricalImages: true }
-    : buildFoldingContext({
-      budgetTokens: 300,
-      keepRounds: 1,
-      env: strategy === undefined ? {} : { [FOLDING_STRATEGY_ENV]: strategy },
-    });
+  // issue #1323（erix 0.39）：`config.folding.context` 只剩数据三格 + 摘要器两上限，
+  // 没有 `strategy` 这一格（缺省即内置 fold-llm）。
+  const foldingContext = buildFoldingContext({
+    budgetTokens: 300,
+    keepRounds: 1,
+    env: {},
+  });
   const events = [];
   const options = buildErixRunOptions({
     provider,
@@ -229,45 +226,25 @@ function countEvent(events, type) {
 // ① 策略生效：不再发 compaction_strategy_fallback，且归因报的是配置的策略名
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('#1277 三档策略都能配起来并被引擎真的执行（无兜底告警 + 归因报配置名）', async () => {
-  for (const strategy of ['fold-llm', 'fold-statistical', 'sliding-window']) {
-    const { llmClient, events, result, error } = await runContractScenario({ strategy });
+test('#1323 0.39 只有 fold-llm 一档：超预算折叠由 provider 摘要器执行，归因报 fold-llm，无兜底告警', async () => {
+  const { llmClient, events, result, error } = await runContractScenario();
 
-    assert.equal(error, undefined, `${strategy} 档不该抛错：${error?.message}`);
-    assert.equal(
-      countEvent(events, 'compaction_strategy_fallback'), 0,
-      `${strategy} 档下 compaction_strategy_fallback 必须为 0（它一出现就说明策略没生效＝配置错误）`,
-    );
-    assert.ok(result.compactionStats.length > 0, `${strategy} 档必须真的发生过折叠`);
-    assert.ok(
-      result.compactionStats.some(stat => stat.strategyName === strategy),
-      `${strategy} 档必须有一折的 strategyName 报配置的那个名字，实际 `
-      + JSON.stringify(result.compactionStats.map(stat => stat.strategyName)),
-    );
-    // 零 LLM 的两档不许有摘要器调用；fold-llm 必须有（且只经 llmClient.call 这一条路）
-    if (strategy === 'fold-llm') {
-      assert.ok(llmClient.chatCalls.length >= 1, 'fold-llm 档必须真的调过摘要器');
-    } else {
-      assert.equal(llmClient.chatCalls.length, 0, `${strategy} 是零 LLM 档，不许有非流式调用`);
-    }
-  }
-});
-
-test('#1277 变异自证：把 strategy 从配置里拿掉（本单之前的状态）⇒ 兜底告警必须变红', async () => {
-  const { events, result } = await runContractScenario({ omitStrategy: true });
-
-  // 这就是改造前的现场：只有预算、没有策略 ⇒ 引擎走库层兜底并发一次告警。
+  assert.equal(error, undefined, `不该抛错：${error?.message}`);
   assert.equal(
-    countEvent(events, 'compaction_strategy_fallback'), 1,
-    '没有 strategy 时引擎必须发 compaction_strategy_fallback——否则上面那条「为 0」的判据是空断言',
+    countEvent(events, 'compaction_strategy_fallback'), 0,
+    '0.39 下 compaction_strategy_fallback 必须为 0（上游已删库层机械兜底与零 LLM 两档）',
   );
-  const names = result.compactionStats.map(stat => stat.strategyName);
-  assert.ok(names.length > 0 && names.every(name => name === 'sliding-window'),
-    `没有策略时归因只能是库层兜底 sliding-window，实际 ${JSON.stringify(names)}`);
+  assert.ok(result.compactionStats.length > 0, '必须真的发生过折叠');
+  assert.ok(
+    result.compactionStats.every(stat => stat.strategyName === 'fold-llm'),
+    '归因必须报 fold-llm，实际 '
+    + JSON.stringify(result.compactionStats.map(stat => stat.strategyName)),
+  );
+  assert.ok(llmClient.chatCalls.length >= 1, 'fold-llm 必须真的调过摘要器（经 llmClient.call 这一条路）');
 });
 
-test('#1277 成本可见：fold-llm 那一次摘要调用走我们的 provider 适配器，且 token 量级入账', async () => {
-  const { llmClient, result } = await runContractScenario({ strategy: 'fold-llm' });
+test('#1323 成本可见：fold-llm 那一次摘要调用走我们的 provider 适配器，且 token 量级入账', async () => {
+  const { llmClient, result } = await runContractScenario();
 
   // 1) 摘要器真的被调了（每折一次多一发）——调用点是 provider-adapter 的 chat → llmClient.call，
   //    所以「我们的观测面」= 这个计数 + 它报的 usage。
@@ -320,7 +297,7 @@ test('#1277 摘要器抛错 ⇒ run 终局 failed / summarizer_failed，日志�
   const requestId = `req-1277-summarizer-throw-${Date.now()}`;
   const deltas = [];
 
-  const error = await withEnv({ ...COMPACT_ENV, [FOLDING_STRATEGY_ENV]: undefined }, async () => {
+  const error = await withEnv({ ...COMPACT_ENV }, async () => {
     try {
       await createLoop().runErix(createFakeExpertService(llmClient), createRunInput({
         requestId,
@@ -370,7 +347,7 @@ test('#1277 变异自证：摘要器换成恒成功 ⇒ 同一格判据必须变
   const requestId = `req-1277-summarizer-ok-${Date.now()}`;
   const deltas = [];
 
-  const result = await withEnv({ ...COMPACT_ENV, [FOLDING_STRATEGY_ENV]: undefined }, async () => (
+  const result = await withEnv({ ...COMPACT_ENV }, async () => (
     createLoop().runErix(createFakeExpertService(llmClient), createRunInput({
       requestId,
       onDelta: delta => deltas.push(delta),
@@ -419,7 +396,7 @@ test('#1277 空摘要（empty_summary）同样是硬失败，kind 原样透出',
   const llmClient = createFakeLLMClient({ summarizer: 'empty' });
   const requestId = `req-1277-summarizer-empty-${Date.now()}`;
 
-  const error = await withEnv({ ...COMPACT_ENV, [FOLDING_STRATEGY_ENV]: undefined }, async () => {
+  const error = await withEnv({ ...COMPACT_ENV }, async () => {
     try {
       await createLoop().runErix(createFakeExpertService(llmClient), createRunInput({ requestId }));
       return null;
@@ -439,35 +416,26 @@ test('#1277 空摘要（empty_summary）同样是硬失败，kind 原样透出',
 // ③ 配置面 e2e：三档经环境变量真的改得动；非法值在**任何 provider 调用之前**就抛
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('#1277 环境变量三档：默认 fold-llm 会调摘要器，零 LLM 两档一次都不调', async () => {
-  for (const [strategy, expectedChatCalls] of [
-    [undefined, 1],
-    ['fold-llm', 1],
-    ['fold-statistical', 0],
-    ['sliding-window', 0],
-  ]) {
+test('#1323 旧 ERIX_FOLDING_STRATEGY 已删除：配什么都仍走 fold-llm、一次不抛', async () => {
+  for (const renamed of [undefined, 'fold-llm', 'fold-statistical', 'sliding-window', 'garbage']) {
     const llmClient = createFakeLLMClient({ summarizer: 'ok' });
-    const requestId = `req-1277-env-${strategy ?? 'unset'}-${Date.now()}`;
+    const requestId = `req-1277-env-${renamed ?? 'unset'}-${Date.now()}`;
     const result = await withEnv(
-      { ...COMPACT_ENV, [FOLDING_STRATEGY_ENV]: strategy },
+      { ...COMPACT_ENV, ERIX_FOLDING_STRATEGY: renamed },
       async () => createLoop().runErix(createFakeExpertService(llmClient), createRunInput({ requestId })),
     );
 
-    assert.equal(result.fullContent, '任务完成 Final answer', `${strategy ?? 'unset'} 档必须正常收尾`);
-    assert.ok(llmClient.chatCalls.length >= expectedChatCalls,
-      `${strategy ?? `unset（默认 ${DEFAULT_FOLDING_STRATEGY}）`} 档的摘要器调用次数下限`);
-    if (expectedChatCalls === 0) {
-      assert.equal(llmClient.chatCalls.length, 0,
-        `${strategy} 是零 LLM 档：折叠一次模型调用都不许有`);
-    }
+    assert.equal(result.fullContent, '任务完成 Final answer', `${renamed ?? 'unset'} 下仍必须正常收尾`);
+    assert.ok(llmClient.chatCalls.length >= 1,
+      `${renamed ?? 'unset'} 下折叠仍必须走 fold-llm 摘要器（旧开关已不存在，不得变成零 LLM 档）`);
   }
 });
 
-test('#1277 非法环境变量：装配处当场抛（点名值/合法清单/变量名），一次 provider 调用都不发', async () => {
+test('#1323 非法摘要器旋钮：装配处当场抛（点名环境变量与收到的值），一次 provider 调用都不发', async () => {
   const llmClient = createFakeLLMClient({ summarizer: 'ok' });
 
   const error = await withEnv(
-    { ...COMPACT_ENV, [FOLDING_STRATEGY_ENV]: 'fold-llm2' },
+    { ...COMPACT_ENV, [FOLD_SUMMARIZER_TIMEOUT_ENV]: '0' },
     async () => {
       try {
         await createLoop().runErix(createFakeExpertService(llmClient), createRunInput({
@@ -480,13 +448,10 @@ test('#1277 非法环境变量：装配处当场抛（点名值/合法清单/变
     },
   );
 
-  assert.ok(error, '非法值必须抛，不许静默退回默认档');
-  assert.equal(error.code, 'invalid_folding_strategy');
-  assert.match(error.message, /fold-llm2/, '必须点名收到的值');
-  assert.match(error.message, /ERIX_FOLDING_STRATEGY/, '必须点名环境变量');
-  for (const name of ['sliding-window', 'fold-statistical', 'fold-llm']) {
-    assert.ok(error.message.includes(name), `必须列全合法值（缺 ${name}）`);
-  }
+  assert.ok(error, '非法值必须抛，不许静默退回默认值');
+  assert.match(error.message, new RegExp(FOLD_SUMMARIZER_TIMEOUT_ENV), '必须点名环境变量');
+  assert.match(error.message, /"0"/, '必须点名收到的值');
+  assert.match(error.message, /正整数毫秒/, '必须说清合法值是什么');
   // 配置错误在**发请求之前**暴露：0 次流式 / 0 次非流式（不烧 token、不产生半截 run）
   assert.equal(llmClient.streamCalls.length, 0);
   assert.equal(llmClient.chatCalls.length, 0);

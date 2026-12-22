@@ -649,11 +649,13 @@ test('runErix maps a retryable provider failure to recovering and recovered SSE 
     assert.equal(result.fullContent, 'Recovered');
     assert.deepEqual(events.map(event => event.type), [
       'recovering',
-      'recovered',
+      // issue #1323（erix 0.39）：重试自愈后的正文走**实时 delta**（上游把无增量的
+      // delta 改成真流式输出）⇒ delta 落在 recovered 之前：recovering → delta → recovered。
       'delta',
+      'recovered',
     ]);
     assert.equal(events[0].attempt, 1);
-    assert.equal(events[1].attempt, 1);
+    assert.equal(events[2].attempt, 1);
     assert.equal(events[0].max_attempts, 2);
   } finally {
     if (previousBaseDelay === undefined) {

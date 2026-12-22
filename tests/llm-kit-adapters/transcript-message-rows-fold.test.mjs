@@ -141,7 +141,13 @@ test("同轮多载体行时正文只挂第一条载体（上游口径），并�
   assert.equal(withMessages[0].dedupKey, `${RUN}:round:1`, "载体 = 同轮第一条匹配行（上游 group.carrier === -1）");
   assert.deepEqual(
     withMessages[0].messages,
-    [{ role: "user", content: "宿主预写" }, msg("A")],
+    [
+      { role: "user", content: "宿主预写" },
+      // issue #1323（erix 0.39）：消息行折进来时带上**信封戳**（读时投影、不落库）：
+      // `round_no` + `row_key` + `msg_seq` 三者合起来才是本轮内稳定地址。
+      // 载体自己带的那条（宿主预写）没有戳（它不属于任何消息行）。
+      { role: "assistant", content: "A", round_no: 1, row_key: `${RUN}:msg:1:0`, msg_seq: 0 },
+    ],
     "touwaka legacy：宿主预写的用户行是该轮载体，其正文必须保留（取并集而非覆盖）",
   );
 });
