@@ -52,7 +52,9 @@ const CONSUMED = {
   // —— 生产代码（lib/）——
   runToolLoop: 'function',                // lib/agent/agent-loop.js:25
   canonicalToOpenAIMessages: 'function',  // lib/agent/agent-loop.js:25 + lib/llm-kit-adapters/provider-adapter.js:29-32
-  canonicalToolsToOpenAI: 'function',     // lib/llm-kit-adapters/provider-adapter.js:29-32
+  canonicalToolsToOpenAI: 'function',     // lib/agent/agent-loop.js:25 + lib/llm-kit-adapters/provider-adapter.js:29-32
+  // issue #1323：折叠预算夹小要按上游 #1091 硬上限同口径扣工具定义 token（estimateToolDefinitionTokens 未导出，用同一对导出名自己算）
+  estimateTokens: 'function',             // lib/agent/agent-loop.js:25
   createBuiltinNotesTools: 'function',    // lib/tool-manager.js:31
   foldMessageRows: 'function',            // lib/llm-kit-adapters/transcript-store.js:89（导入即重命名 upstreamFoldMessageRows）
   isNoteRecord: 'function',               // lib/notes/notes-policy.js:12 + lib/notes/erix-notes-store-adapter.js:39
