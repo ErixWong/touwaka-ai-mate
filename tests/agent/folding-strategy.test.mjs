@@ -292,6 +292,49 @@ test('#1277 日志字段：kind / 根因 / 策略名都在，且明确写死 hos
   assert.equal(summarizerFailureLogFields(longDetail, {}).detail.length, 500);
 });
 
+test('#1323 摘要器失败新增时间类字段与 failFast（缺值写 null，不造 0；非法数当没有）', () => {
+  const described = describeSummarizerFailure(summarizerFailureError({
+    extraDetails: {
+      budgetMs: 180000,
+      spentMs: 120000,
+      timeoutMs: 30000,
+      perCallTimeoutMs: 120000,
+      instanceTimeoutMs: 60000,
+      failFast: true,
+      budgetExhausted: true,
+    },
+  }));
+  assert.equal(described.budgetMs, 180000);
+  assert.equal(described.spentMs, 120000);
+  assert.equal(described.timeoutMs, 30000);
+  assert.equal(described.perCallTimeoutMs, 120000);
+  assert.equal(described.instanceTimeoutMs, 60000);
+  assert.equal(described.failFast, true);
+  assert.equal(described.budgetExhausted, true);
+  const fields = summarizerFailureLogFields(described, { request_id: 'req-1323' });
+  assert.equal(fields.budget_ms, 180000);
+  assert.equal(fields.spent_ms, 120000);
+  assert.equal(fields.timeout_ms, 30000);
+  assert.equal(fields.per_call_timeout_ms, 120000);
+  assert.equal(fields.instance_timeout_ms, 60000);
+  assert.equal(fields.fail_fast, true);
+  assert.equal(fields.budget_exhausted, true);
+
+  // 缺值 / 非法值：字段写 null（或 fail_fast false），绝不造 0 或字符串
+  const bare = summarizerFailureLogFields(describeSummarizerFailure(summarizerFailureError()), {});
+  for (const key of ['budget_ms', 'spent_ms', 'timeout_ms', 'per_call_timeout_ms', 'instance_timeout_ms']) {
+    assert.equal(bare[key], null, `${key} 缺值时必须为 null，实际=${JSON.stringify(bare[key])}`);
+  }
+  assert.equal(bare.fail_fast, false);
+  const bad = describeSummarizerFailure(summarizerFailureError({
+    extraDetails: { budgetMs: '180000', spentMs: Number.NaN, timeoutMs: Infinity, failFast: false },
+  }));
+  for (const key of ['budgetMs', 'spentMs', 'timeoutMs']) {
+    assert.equal(Object.hasOwn(bad, key), false, `${key} 非法值不得写进 described`);
+  }
+  assert.equal(Object.hasOwn(bad, 'failFast'), false, 'failFast=false 不得当事实写键');
+});
+
 test('#1277 可读错误：message 带 kind 与根因，终局字段原样搬过、原始错误挂 cause', () => {
   const original = summarizerFailureError({ kind: 'empty_summary', rootErrorCode: 'summarizer_empty_summary' });
   const readable = createReadableSummarizerFailure(original);

@@ -1166,6 +1166,13 @@ class StreamController {
               request_id,
               ...delta,
             });
+          } else if (delta.type === 'round_dropped') {
+            // issue #1323（erix 0.39 #1192）：max_tokens 截断带 tool_use ⇒ 引擎整轮作废，
+            // 宿主已回滚累积串；转发给前端清掉已流出的作废草稿（不改状态机，run 仍在 running）。
+            this._broadcastToConnections(expert_id, user_id, userConnections, 'round_dropped', {
+              request_id,
+              ...delta,
+            });
           } else if (delta.type === 'recovering') {
             // 状态机统一入口：running -> recovering
             this._transitionRuntimeState(request_id, RUNTIME_PHASE.RECOVERING, {

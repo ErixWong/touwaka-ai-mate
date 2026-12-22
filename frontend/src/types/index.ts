@@ -360,6 +360,7 @@ export type SSEEventType =
   | 'tool_results'
   | 'recovering'
   | 'recovered'
+  | 'round_dropped'
   | 'complete'
   | 'error'
   | 'heartbeat'

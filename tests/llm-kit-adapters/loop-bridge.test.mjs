@@ -1163,3 +1163,63 @@ test("旧扁平写法被引擎当场拒，且报错点名新家（迁移不是�
     );
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1323：本地静态 modelConfig resolver（上游 0.35 删了 createModelConfigResolver 导出，
+// 语义照抄 v0.39.0 `src/config/static.js` + `src/config/api-key.js`）
+// ─────────────────────────────────────────────────────────────────────────────
+
+test("本地 modelConfig resolver：默认槽 / 命名槽 / 未知名报错 / 原型名不算槽 / apiKey 三步", async () => {
+  const bare = buildErixRunOptions({ executeTool: async () => "ok", modelConfig: { model_name: "m", apiKey: "k-direct" } });
+  assert.equal(typeof bare.modelConfig.resolve, "function");
+  assert.deepEqual(await bare.modelConfig.resolve(), { model_name: "m", apiKey: "k-direct" });
+  assert.deepEqual(await bare.modelConfig.resolve(undefined), { model_name: "m", apiKey: "k-direct" });
+  assert.deepEqual(await bare.modelConfig.resolve(null), { model_name: "m", apiKey: "k-direct" });
+
+  // 未知名必须硬失败并列出可用槽（不静默回落 default）
+  await assert.rejects(
+    () => bare.modelConfig.resolve("missing"),
+    (error) => {
+      assert.match(error.message, /No model config for slot "missing"/);
+      assert.match(error.message, /available slots: default/);
+      return true;
+    },
+  );
+  // 原型成员不是合法槽名（Object.hasOwn 而非 in）
+  await assert.rejects(() => bare.modelConfig.resolve("__proto__"), /No model config for slot "__proto__"/);
+  await assert.rejects(() => bare.modelConfig.resolve("constructor"), /No model config for slot "constructor"/);
+  // 非字符串槽名 TypeError（与上游同口径）
+  await assert.rejects(() => bare.modelConfig.resolve(42), TypeError);
+
+  // slots 包装：命名槽可达，default 仍可用
+  const wrapped = buildErixRunOptions({
+    executeTool: async () => "ok",
+    modelConfig: {
+      slots: {
+        default: { model_name: "d" },
+        cheap: { model_name: "c", apiKeyEnv: "ERIX_TEST_RESOLVER_KEY" },
+      },
+    },
+  });
+  assert.deepEqual(await wrapped.modelConfig.resolve(), { model_name: "d" });
+  assert.deepEqual(await wrapped.modelConfig.resolve("cheap"), { model_name: "c", apiKeyEnv: "ERIX_TEST_RESOLVER_KEY" });
+  const previous = process.env.ERIX_TEST_RESOLVER_KEY;
+  process.env.ERIX_TEST_RESOLVER_KEY = "k-from-env";
+  try {
+    assert.deepEqual(await wrapped.modelConfig.resolve("cheap"), {
+      model_name: "c",
+      apiKeyEnv: "ERIX_TEST_RESOLVER_KEY",
+      apiKey: "k-from-env",
+    });
+  } finally {
+    if (previous === undefined) delete process.env.ERIX_TEST_RESOLVER_KEY;
+    else process.env.ERIX_TEST_RESOLVER_KEY = previous;
+  }
+
+  // 畸形槽配置不静默降级成空对象（#1323 评审项）
+  const malformed = buildErixRunOptions({ executeTool: async () => "ok", modelConfig: { slots: { default: null } } });
+  await assert.rejects(() => malformed.modelConfig.resolve(), TypeError);
+  // 非对象槽值同样报错
+  const scalarSlot = buildErixRunOptions({ executeTool: async () => "ok", modelConfig: { slots: { default: "not-an-object" } } });
+  await assert.rejects(() => scalarSlot.modelConfig.resolve(), TypeError);
+});

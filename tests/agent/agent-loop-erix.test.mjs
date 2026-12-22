@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 
 import { openTestDatabase, DEFAULT_CREDS_PATH } from '../helpers/test-db-guard.mjs';
-import { AgentLoop, emptyFinalFallbackText } from '../../lib/agent/agent-loop.js';
+import { AgentLoop, emptyFinalFallbackText, resolveFinalContent } from '../../lib/agent/agent-loop.js';
 import { buildErixRunOptions } from '../../lib/llm-kit-adapters/loop-bridge.js';
 import logger from '../../lib/logger.js';
 
@@ -1237,6 +1237,12 @@ test('runErix 0.39 max_tokens_tool_use_dropped：整轮作废（含已流出的�
   assert.equal(toolExecutions, 0, '被丢弃的 tool_use 不得执行');
   assert.equal(result.fullContent, 'DONE', '作废轮的正文不得进终稿');
   assert.equal(events.some(event => event.type === 'tool_result'), false);
+  // 已实时流出去的作废轮碎片必须能被前端撤回：宿主发 round_dropped 带截断后的累积串。
+  const droppedEvent = events.find(event => event.type === 'round_dropped');
+  assert.ok(droppedEvent, `必须发 round_dropped 让前端清掉作废草稿，实际=${JSON.stringify(events.map(e => e.type))}`);
+  assert.equal(droppedEvent.content, '', 'round_dropped 的 content 必须是回滚到轮起点后的累积串（不含作废轮碎片）');
+  assert.equal(droppedEvent.reasoning_content, '');
+  assert.equal(droppedEvent.round, 1);
 
   const droppedWarn = warnings.find(item => item.fields?.event === 'erix.max_tokens_tool_use_dropped');
   assert.ok(droppedWarn, `必须记一笔 erix.max_tokens_tool_use_dropped，实际=${JSON.stringify(warnings.map(w => w.fields?.event))}`);
@@ -1268,6 +1274,45 @@ test('runErix 折叠预算夹小按生产 ai_model 行口径：窗口在 max_tok
     assert.equal(clamped.fields.max_output_tokens, 4096);
     assert.equal(clamped.fields.requested_budget_tokens, 80000);
     assert.equal(clamped.fields.clamped_budget_tokens, Math.floor((32768 - 4096) / 2));
+  });
+});
+
+test('runErix 折叠预算夹小扣除工具定义 token（#1091 硬上限同口径，工具面很大时仍不越界）', async () => {
+  await withEnv('CHAT_COMPACT_BUDGET_TOKENS', undefined, async () => {
+    const hugeDescription = '工具说明'.repeat(4000);
+    const tools = [{
+      type: 'function',
+      function: {
+        name: 'echo',
+        description: hugeDescription,
+        parameters: { type: 'object' },
+      },
+    }];
+    const { result, warnings } = await withWarnCapture(async (captured) => {
+      const expertService = createFakeExpertService({ noTool: true });
+      const result = await createLoop().runErix(expertService, createInput({
+        tools,
+        modelConfig: {
+          model_name: 'test-model',
+          max_tokens: 32768,
+          max_output_tokens: 4096,
+        },
+      }));
+      return { result, warnings: captured };
+    });
+
+    assert.equal(result.fullContent, '任务完成 Final answer', '扣除工具定义后夹小仍必须跑通（不扣则 invalid_budget）');
+    const clamped = warnings.find(item => item.fields?.event === 'erix.folding_budget_clamped');
+    assert.ok(clamped, `必须打 erix.folding_budget_clamped，实际=${JSON.stringify(warnings.map(w => w.fields?.event))}`);
+    const toolTokens = clamped.fields.tool_definition_tokens;
+    assert.ok(Number.isSafeInteger(toolTokens) && toolTokens > 10000, `工具定义 token 必须被计入：${toolTokens}`);
+    const hardLimit = 32768 - 4096 - toolTokens;
+    assert.equal(
+      clamped.fields.clamped_budget_tokens,
+      Math.floor(hardLimit / 2),
+      '夹小值必须按 窗口 - 输出 - 工具定义 的一半算',
+    );
+    assert.ok(clamped.fields.clamped_budget_tokens < hardLimit, '夹小值必须严格小于硬上限');
   });
 });
 
@@ -1308,4 +1353,47 @@ test('emptyFinalFallbackText（D2）：仅空终稿按 termination.reason 分流
   assert.equal(emptyFinalFallbackText({ reason: 'failed' }), '我已处理您的请求，但没有生成具体的回复内容。');
   assert.equal(emptyFinalFallbackText(undefined), '我已处理您的请求，但没有生成具体的回复内容。');
   assert.equal(emptyFinalFallbackText(null), '我已处理您的请求，但没有生成具体的回复内容。');
+});
+
+test('resolveFinalContent（D2 / #1323）：引擎通用兜底（finalTextFallback: true）按空终稿分流；非空终稿原样透传', () => {
+  const GENERIC = '我已处理您的请求，但没有生成具体的回复内容。';
+  // 0.39 强制收尾且终稿空白 ⇒ 引擎把通用兜底写进 finalText 并标 finalTextFallback: true。
+  for (const [reason, pattern] of [
+    ['continuation_exhausted', /长度限制/],
+    ['budget_below_working_set', /上下文预算/],
+  ]) {
+    const resolved = resolveFinalContent({
+      finalText: 'FORCED_FINAL_FALLBACK_TEXT_ENGINE',
+      finalTextFallback: true,
+      roundContent: '',
+      termination: { reason },
+    });
+    assert.equal(resolved.fallback, true, `${reason}：finalTextFallback 必须按空终稿处理`);
+    assert.equal(resolved.engineFallback, true);
+    assert.match(resolved.content, pattern);
+    assert.notEqual(resolved.content, 'FORCED_FINAL_FALLBACK_TEXT_ENGINE', '引擎通用兜底不得当终稿透传');
+  }
+  // 其它 reason 仍走通用兜底文案（窄口：只换空正文的通用兜底）
+  const generic = resolveFinalContent({
+    finalText: 'FORCED_FINAL_FALLBACK_TEXT_ENGINE',
+    finalTextFallback: true,
+    roundContent: '',
+    termination: { reason: 'max_rounds_cap' },
+  });
+  assert.equal(generic.content, GENERIC);
+  assert.equal(generic.fallback, true);
+  // 非空终稿原样透传（finalText 优先，roundContent 空值兜底）
+  assert.deepEqual(
+    resolveFinalContent({ finalText: '模型终稿', roundContent: '最后一轮正文', termination: { reason: 'end_turn' } }),
+    { content: '模型终稿', fallback: false, engineFallback: false },
+  );
+  assert.deepEqual(
+    resolveFinalContent({ finalText: '', roundContent: '最后一轮正文', termination: { reason: 'end_turn' } }),
+    { content: '最后一轮正文', fallback: false, engineFallback: false },
+  );
+  // 空白终稿且没有引擎兜底标记 ⇒ 也按空终稿分流
+  const blank = resolveFinalContent({ finalText: '   ', roundContent: '', termination: { reason: 'continuation_exhausted' } });
+  assert.equal(blank.fallback, true);
+  assert.equal(blank.engineFallback, false);
+  assert.match(blank.content, /长度限制/);
 });

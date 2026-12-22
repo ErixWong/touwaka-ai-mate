@@ -449,6 +449,39 @@ export function useSSEHandler(options: UseSSEHandlerOptions) {
           }
           break
 
+        case 'round_dropped':
+          // issue #1323（erix 0.39 #1192）：max_tokens 截断带 tool_use ⇒ 引擎整轮作废。
+          // 清掉本轮流式草稿并回填宿主回滚后的累积正文（不含被作废轮的碎片）。
+          if (isManuallyStoppedRequest(data.request_id)) {
+            break
+          }
+          if (flushTimer) {
+            clearTimeout(flushTimer)
+            flushTimer = null
+          }
+          contentBuffer = ''
+          reasoningBuffer = ''
+          if (data.request_id) {
+            bindPendingAssistantToRequest(data.request_id)
+          }
+          {
+            const assistant = chatStore.findStreamingAssistantByRequestId(data.request_id || '')
+            if (assistant) {
+              if (typeof data.content === 'string') {
+                chatStore.updateMessageContent(
+                  assistant.id,
+                  data.content,
+                  'streaming'
+                )
+              }
+              if (typeof data.reasoning_content === 'string') {
+                chatStore.updateMessageReasoningContent(assistant.id, data.reasoning_content)
+              }
+            }
+          }
+          bumpSendingTimeoutProtection()
+          break
+
         case 'recovering':
           if (isManuallyStoppedRequest(data.request_id)) {
             break
