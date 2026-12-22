@@ -3,7 +3,7 @@ import { after, test } from 'node:test';
 import { randomUUID } from 'node:crypto';
 
 import { openTestDatabase, DEFAULT_CREDS_PATH } from '../helpers/test-db-guard.mjs';
-import { AgentLoop } from '../../lib/agent/agent-loop.js';
+import { AgentLoop, emptyFinalFallbackText } from '../../lib/agent/agent-loop.js';
 import { buildErixRunOptions } from '../../lib/llm-kit-adapters/loop-bridge.js';
 import logger from '../../lib/logger.js';
 
@@ -802,19 +802,15 @@ test('runErix emits history_compacted with the compaction shape', async () => {
 
   await withEnv('CHAT_COMPACT_BUDGET_TOKENS', '1', async () => {
     await withEnv('CHAT_COMPACT_KEEP_ROUNDS', '0', async () => {
-      // issue #1277：本用例钉的是**压缩事件的形状** + 「机械折叠真的把 tokens 降下来了」。
-      // 后者是 `sliding-window` 的专属性质，**不是**语义折叠的性质：默认档从 #1277 起是
-      // `fold-llm`，在预算=1 这种荒谬预算下摘要文本本身就可能比被折掉的原文更长
-      // （实测 52 → 111 tok），`tokensAfter < tokensBefore` 在那一档不成立也不该成立。
-      // 所以这里把策略钉在 `sliding-window`，保持本用例的原意；`fold-llm` 档的折叠判据在
-      // `tests/agent/fold-strategy-contract.test.mjs`（含 `history_compacted` 与摘要成本）。
-      await withEnv('ERIX_FOLDING_STRATEGY', 'sliding-window', async () => {
-        await createLoop().runErix(expertService, createInput({
-          tools: [],
-          currentMessages: historicalMessages,
-          onDelta: event => events.push(event),
-        }));
-      });
+      // issue #1323（erix 0.39）：0.35 起折叠只剩内置 `fold-llm` 一档，
+      // `ERIX_FOLDING_STRATEGY` 已删（配了也不影响）；这里只钉事件形状与
+      // 「预算=1 时确实触发折叠且 tokens 有变化」。`fold-llm` 的折叠判据在
+      // `tests/agent/fold-strategy-contract.test.mjs`。
+      await createLoop().runErix(expertService, createInput({
+        tools: [],
+        currentMessages: historicalMessages,
+        onDelta: event => events.push(event),
+      }));
     });
   });
 
@@ -1119,4 +1115,197 @@ test('runErix 遇同 key 异 payload 冲突：丢弃本次写入、不重试、r
     logger.error = originalError;
     await cleanupRun(requestId);
   }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// issue #1323（erix 0.39）行为跟版：流式重试回滚 / max_tokens 带 tool_use 作废 /
+// 折叠预算夹小 / 空终稿文案（D2）
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function withWarnCapture(callback) {
+  const warnings = [];
+  const originalWarn = logger.warn;
+  logger.warn = (message, fields) => {
+    warnings.push({ message: String(message), fields });
+  };
+  try {
+    return await callback(warnings);
+  } finally {
+    logger.warn = originalWarn;
+  }
+}
+
+test('runErix 0.39 流式重试：失败尝试已流出的正文/推理不得进终稿，recovering 带的是截断后的串（#1169）', async () => {
+  const previousBaseDelay = process.env.CHAT_STREAM_RECOVERY_BASE_DELAY_MS;
+  const previousMaxDelay = process.env.CHAT_STREAM_RECOVERY_MAX_DELAY_MS;
+  process.env.CHAT_STREAM_RECOVERY_BASE_DELAY_MS = '0';
+  process.env.CHAT_STREAM_RECOVERY_MAX_DELAY_MS = '0';
+
+  try {
+    const expertService = createFakeExpertService({ noTool: true });
+    let calls = 0;
+    expertService.llmClient.callStream = async (_modelConfig, _messages, options) => {
+      calls += 1;
+      if (calls === 1) {
+        // 0.39 #1169：失败尝试的碎片是**实时**派发的（宿主拦不住），但宿主必须把
+        // 自己的累积串与 recovering 事件截回尝试起点。
+        options.onDelta('half-baked ');
+        options.onReasoningDelta('think ');
+        const error = new Error('socket hang up');
+        error.code = 'ECONNRESET';
+        throw error;
+      }
+      options.onDelta('Final');
+      options.onReasoningDelta('done');
+    };
+
+    const events = [];
+    const result = await createLoop().runErix(expertService, createInput({
+      tools: [],
+      onDelta: event => events.push(event),
+    }));
+
+    assert.equal(calls, 2);
+    assert.equal(result.fullContent, 'Final', '失败尝试的残文不得拼进终稿');
+    assert.equal(result.fullReasoningContent, 'done', '失败尝试的推理碎片不得拼进推理正文');
+    assert.equal(result.fullContent.includes('half-baked'), false);
+
+    const recovering = events.find(event => event.type === 'recovering');
+    assert.ok(recovering, '必须发 recovering');
+    assert.equal(recovering.content, '', 'recovering 的 content 必须是截断后的累积串（空）');
+    assert.equal(recovering.reasoning_content, '', 'recovering 的 reasoning_content 必须截断');
+    // 实时派发下 delta 已流出（宿主拦不住）⇒ recovering 必须排在第一个 delta 之后，
+    // 前端据此清空本次尝试的草稿（上游升级指南 §2.1）。
+    const firstDeltaIndex = events.findIndex(event => event.type === 'delta');
+    const recoveringIndex = events.findIndex(event => event.type === 'recovering');
+    assert.ok(firstDeltaIndex >= 0 && firstDeltaIndex < recoveringIndex);
+    assert.deepEqual(events.map(event => event.type), [
+      'delta',
+      'reasoning_delta',
+      'recovering',
+      'delta',
+      'reasoning_delta',
+      'recovered',
+    ]);
+  } finally {
+    if (previousBaseDelay === undefined) {
+      delete process.env.CHAT_STREAM_RECOVERY_BASE_DELAY_MS;
+    } else {
+      process.env.CHAT_STREAM_RECOVERY_BASE_DELAY_MS = previousBaseDelay;
+    }
+    if (previousMaxDelay === undefined) {
+      delete process.env.CHAT_STREAM_RECOVERY_MAX_DELAY_MS;
+    } else {
+      process.env.CHAT_STREAM_RECOVERY_MAX_DELAY_MS = previousMaxDelay;
+    }
+  }
+});
+
+test('runErix 0.39 max_tokens_tool_use_dropped：整轮作废（含已流出的正文），不执行工具，下一轮正常收尾（#1192）', async () => {
+  const expertService = createFakeExpertService({ noTool: true });
+  let calls = 0;
+  expertService.llmClient.callStream = async (_modelConfig, _messages, options) => {
+    calls += 1;
+    if (calls === 1) {
+      options.onDelta('partial round text ');
+      options.onToolCall([{
+        id: 'call_dropped',
+        type: 'function',
+        function: { name: 'echo', arguments: '{"value":1}' },
+      }]);
+      return { stopReason: 'max_tokens' };
+    }
+    options.onDelta('DONE');
+    return undefined;
+  };
+
+  let toolExecutions = 0;
+  const events = [];
+  const { result, warnings } = await withWarnCapture(async (captured) => {
+    const result = await createLoop({
+      execute_tools: async () => {
+        toolExecutions += 1;
+        return [];
+      },
+    }).runErix(expertService, createInput({
+      onDelta: event => events.push(event),
+    }));
+    return { result, warnings: captured };
+  });
+
+  assert.equal(calls, 2, '作废后引擎 nudge 重发（下一轮）');
+  assert.equal(toolExecutions, 0, '被丢弃的 tool_use 不得执行');
+  assert.equal(result.fullContent, 'DONE', '作废轮的正文不得进终稿');
+  assert.equal(events.some(event => event.type === 'tool_result'), false);
+
+  const droppedWarn = warnings.find(item => item.fields?.event === 'erix.max_tokens_tool_use_dropped');
+  assert.ok(droppedWarn, `必须记一笔 erix.max_tokens_tool_use_dropped，实际=${JSON.stringify(warnings.map(w => w.fields?.event))}`);
+  assert.equal(droppedWarn.fields.droppedToolCallCount, 1);
+  assert.deepEqual(droppedWarn.fields.droppedToolCallNames, ['echo']);
+});
+
+test('runErix 折叠预算夹小按生产 ai_model 行口径：窗口在 max_tokens、输出上限在 max_output_tokens（#1323）', async () => {
+  await withEnv('CHAT_COMPACT_BUDGET_TOKENS', undefined, async () => {
+    // 生产路径的 modelConfig 是 ai_model 行：没有 context_window_tokens 列，
+    // 上下文窗口在 max_tokens（loop-bridge 的 modelMetadataFor 同口径）。
+    const { result, warnings } = await withWarnCapture(async (captured) => {
+      const expertService = createFakeExpertService({ noTool: true });
+      const result = await createLoop().runErix(expertService, createInput({
+        tools: [],
+        modelConfig: {
+          model_name: 'test-model',
+          max_tokens: 32768,
+          max_output_tokens: 4096,
+        },
+      }));
+      return { result, warnings: captured };
+    });
+
+    assert.equal(result.fullContent, '任务完成 Final answer', '夹小后必须能跑通（不夹则引擎 invalid_budget）');
+    const clamped = warnings.find(item => item.fields?.event === 'erix.folding_budget_clamped');
+    assert.ok(clamped, `必须打 erix.folding_budget_clamped，实际=${JSON.stringify(warnings.map(w => w.fields?.event))}`);
+    assert.equal(clamped.fields.context_window_tokens, 32768, '窗口必须取自 max_tokens（生产列名）');
+    assert.equal(clamped.fields.max_output_tokens, 4096);
+    assert.equal(clamped.fields.requested_budget_tokens, 80000);
+    assert.equal(clamped.fields.clamped_budget_tokens, Math.floor((32768 - 4096) / 2));
+  });
+});
+
+test('runErix 窗口与输出上限相等（qwen3.6:35b 那行数据）：打 erix.folding_budget_unusable 且引擎 invalid_budget 拒绝（#1323）', async () => {
+  await withEnv('CHAT_COMPACT_BUDGET_TOKENS', undefined, async () => {
+    const { warnings } = await withWarnCapture(async (captured) => {
+      await assert.rejects(
+        () => createLoop().runErix(createFakeExpertService({ noTool: true }), createInput({
+          tools: [],
+          modelConfig: {
+            model_name: 'test-model',
+            max_tokens: 128000,
+            max_output_tokens: 128000,
+          },
+        })),
+        (error) => {
+          assert.equal(error.code, 'invalid_budget', `必须由引擎以 invalid_budget 拒绝：${error.message}`);
+          return true;
+        },
+      );
+      return { warnings: captured };
+    });
+
+    const unusable = warnings.find(item => item.fields?.event === 'erix.folding_budget_unusable');
+    assert.ok(unusable, `必须打 erix.folding_budget_unusable，实际=${JSON.stringify(warnings.map(w => w.fields?.event))}`);
+    assert.equal(unusable.fields.context_window_tokens, 128000);
+    assert.equal(unusable.fields.max_output_tokens, 128000);
+    assert.equal(warnings.some(item => item.fields?.event === 'erix.folding_budget_clamped'), false,
+      '装不下任何输入时不应伪装成「夹小成功」');
+  });
+});
+
+test('emptyFinalFallbackText（D2）：仅空终稿按 termination.reason 分流，其余仍走通用兜底', () => {
+  assert.match(emptyFinalFallbackText({ reason: 'continuation_exhausted' }), /长度限制/);
+  assert.match(emptyFinalFallbackText({ reason: 'continuation_exhausted' }), /缩小任务范围/);
+  assert.match(emptyFinalFallbackText({ reason: 'budget_below_working_set' }), /上下文预算/);
+  assert.equal(emptyFinalFallbackText({ reason: 'completed' }), '我已处理您的请求，但没有生成具体的回复内容。');
+  assert.equal(emptyFinalFallbackText({ reason: 'failed' }), '我已处理您的请求，但没有生成具体的回复内容。');
+  assert.equal(emptyFinalFallbackText(undefined), '我已处理您的请求，但没有生成具体的回复内容。');
+  assert.equal(emptyFinalFallbackText(null), '我已处理您的请求，但没有生成具体的回复内容。');
 });
