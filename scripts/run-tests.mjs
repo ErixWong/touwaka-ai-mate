@@ -17,9 +17,9 @@
  *      `--verify-quarantine` 把隔离项真跑一遍，防止隔离名单只增不减；
  *   4. **串行**：沿用 `test:llm-kit` 的 `--test-concurrency=1`（共享 llm_kit_test 库，
  *      其中 `transcript-rounds-ddl.test.mjs` 会 DROP/重建两张新表，文件之间必须串行）；
- *   5. **已知 skip-pattern 原样继承**：`test:llm-kit` / `test:store-contract` 里的
- *      `--test-skip-pattern` 一条都不放宽，本脚本用**同一份字符串**（守卫格
- *      `tests/quarantine-manifest.test.mjs` 断言它与 package.json 逐字相等）。
+ *   5. **skip-pattern 三入口逐字一致**：`test:llm-kit` / `test:store-contract` / 本脚本的
+ *      skip-pattern 必须同一份（守卫格 `tests/quarantine-manifest.test.mjs` 钉死）。
+ *      issue #1323（erix 0.39）起三者均为**空**（上游契约格不再需要按名过滤，见 KNOWN_SKIP_PATTERN 注释）；
  *
  * issue #1280（计数与 rc 的真实性）追加的约束：
  *   6. **两种 reporter 都认**：TAP（`# tests N` / `not ok N - 名字`，Node 22 默认）与
@@ -61,17 +61,16 @@ const QUARANTINE_PATH = join(TESTS_DIR, 'QUARANTINE.mjs');
 
 /**
  * 已知 skip-pattern —— 与 `package.json` 的 `test:llm-kit` / `test:store-contract`
- * **逐字相同**（守卫格钉死）。含义：这批 run snapshot / run-state 用例要的存储面
- * 尚未落地，两个既有脚本早已显式跳过；聚合入口继承同一口径，既不放宽也不扩大。
- * 实测（issue #1253 第 1 阶段，别被 `# skipped 0` 骗了）：这条 pattern **不是惰性的**——
- * 它把 7 个用例整条从运行里摘掉（`test:llm-kit` 535 → 528 例），而 `# skipped` 仍报 0：
- * node 的 `--test-skip-pattern` 是**过滤**不是 skip，被摘掉的用例在 TAP 里完全不留痕。
- * 摘掉的 7 条里 6 条现在会红（run snapshot / run-state 六条），1 条会过
- * （`run snapshot/run-state 写失败向上抛出`）。这是本单**继承**的既有口径，
- * 第 2 阶段要不要动它由 Eric 定；本阶段一条未改。
+ * **逐字相同**（守卫格钉死）。
+ *
+ * issue #1323（erix-agent 0.39.0）：这条 pattern 已**清空**（空串 = 不过滤）。
+ * 原来的 7 个名字全是「run snapshot / run-state 可选 capability 未实现」的上游契约格；
+ * 0.39 上游套件已删掉 run snapshot 族（0.33 #838 退役），run-state 族改成
+ * `capabilityPresent()` 守卫（缺席即记账跳过，不再无条件调可选方法）⇒ 不再需要按用例名
+ * 过滤。实测：清空后 `test:llm-kit` 596 例全绿、0 过滤（上游 26 格全跑）。
+ * 反弱化口径不变：三个入口必须**逐字相同**；要给某格开豁免先改这里与守卫格。
  */
-export const KNOWN_SKIP_PATTERN =
-  'run snapshot 往返保真与 latest-only 覆盖语义$|run snapshot 未知 runId 返回 undefined$|run snapshot/run-state 多 runId 隔离$|新写入的 run-state 快照不包含终态 state$|run snapshot/run-state 写失败向上抛出$|run-state 快照保真且终态独立读取$|run-state 未知 runId 返回 undefined$';
+export const KNOWN_SKIP_PATTERN = '';
 
 /** 多数用例要真连库；缺了就是假绿，必须大声失败。 */
 export const REQUIRED_ENV = ['DB_HOST', 'DB_PORT', 'DB_USER', 'DB_PASSWORD', 'DB_NAME'];
