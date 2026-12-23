@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-23
+
+> 主线是 **erix-agent 0.31 → 0.39 的宿主侧升级与适配**（#1323）：折叠只剩内置 `fold-llm`、
+> 流式重试实时派发与 `max_tokens` + `tool_use` 整轮作废的宿主回滚、事件面与能力清单跟版。
+> **零 DDL、零新增依赖。**
+
+### 升级步骤
+
+1. `npm i` —— `erix-agent` 现为 `^0.39.0`（0.x caret 不跨 minor，下次跨 minor 仍需显式改范围）。
+2. **无需跑 `upgrade-database.js`**：本次零 DDL（0.39 的落盘变化全在 `record_json` / `meta_json` 的 JSON 内部新键）。
+3. **破坏性配置变更**：`ERIX_FOLDING_STRATEGY` 环境变量已删除（上游 0.35 删了 `context.strategy` 名字形态、
+   零 LLM 两档 `sliding-window` / `fold-statistical` 与库层机械兜底）；引擎只剩内置 `fold-llm`，
+   摘要器两层死线旋钮仍为 `ERIX_FOLD_SUMMARIZER_TIMEOUT_MS` / `ERIX_FOLD_SUMMARIZER_BUDGET_MS`。
+4. **折叠预算硬上限**：0.39 每轮校验 `budgetTokens ≤ 上下文窗口 − 输出上限 − 工具定义`（不满足即 `invalid_budget`）。
+   宿主按生产 `ai_model` 行口径（窗口 = `max_tokens`、输出 = `max_output_tokens`）自动夹小到硬上限一半并
+   WARN `erix.folding_budget_clamped`；窗口装不下任何输入时 WARN `erix.folding_budget_unusable` 并仍由引擎拒绝
+   （请修该模型行的 `max_output_tokens`）。
+5. **前端**：新增 SSE 事件 `round_dropped`（`max_tokens` 截断带 `tool_use` 整轮作废时撤回已流出的草稿），
+   升级后需重新构建前端产物。
+
+### Added
+
+- **折叠预算夹小与窗口告警** —— 按上游 #996/#1091 硬上限同口径（扣除工具定义 token）自动夹小并 WARN；窗口装不下任何输入时点名模型行 (#1323)
+- **空终稿明确文案（D2）** —— `continuation_exhausted` / `budget_below_working_set` 且终稿为空（含 0.39 `finalTextFallback` 引擎通用兜底占位）时给明确用户提示 (#1323)
+- **`round_dropped` SSE 事件** —— 前端撤回被作废轮的流式草稿 (#1323)
+- **摘要器失败观测补齐** —— 日志新增 `budget_ms` / `spent_ms` / `timeout_ms` / `per_call_timeout_ms` / `instance_timeout_ms` / `fail_fast` / `budget_exhausted`（缺值写 null，不造 0） (#1323)
+- **事件面显式处理 6 种新事件** —— `round_usage` / `history_block_budget` / `board_rejected` / `store_folds_channel_absent` / `final_text_textualized_tool_call` / `user_turn_guard_unrecoverable` (#1323)
+
+### Changed
+
+- **`erix-agent` 0.31.0 → 0.39.0** —— `createModelConfigResolver` 本地化（语义对齐上游 `src/config/static.js` + `api-key.js`）、`projectTranscriptForDisplay` 投影进测试 helper、导出面消费名单跟版 (#1323)
+- **终稿取值** —— 优先取引擎 `loopResult.finalText`，`roundContent` 仅作空值兜底；`finalTextShape` / `termination.reason` 只留日志不落库 (#1323)
+- **折叠配置面** —— 不再输出 `strategy`；`ERIX_FOLDING_STRATEGY` 及三值域/报错类删除 (#1323)
+- **`transcript-store` 写侧轮号守卫** —— `appendRound` 的 `round` 必须是安全整数，否则抛 `TypeError` (#1323)
+- **上游契约套件跟版** —— 0.39 `transcriptStoreContract` 26 格全跑（run-state 可选能力改由上游存在性守卫，三入口 skip-pattern 清空） (#1323)
+
+### Fixed
+
+- **0.39 #1169 流式重试实时派发** —— 失败尝试已流出的正文/推理不再拼进终稿或推理正文（`recovering` 先截回尝试起点再发事件，不在 `attempt:1` 清空） (#1323)
+- **0.39 #1192 `max_tokens` 截断带 `tool_use`** —— 整轮作废：回滚到轮起点、不执行半截工具调用、通知前端撤回草稿 (#1323)
+- **可选能力降噪清单跟版** —— `saveRunSnapshot` 已随上游退役，`appendRecoveryRow` / `clearRecoveryRows` 列入预期降级 (#1323)
+
 ## [0.6.0] - 2026-11-02
 
 > 主线是 **erix-agent 0.20 → 0.29 的宿主侧迁移与消息面收口**（#1227 全四阶段：调用面命名空间、store 契约、投影重建与对账、回滚演练），
