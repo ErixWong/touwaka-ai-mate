@@ -26,8 +26,9 @@ node scripts/run-tests.mjs --include-quarantine  # 连隔离项一起跑（诊�
   在 `$TMPDIR` 取一把跨进程锁——**多个 worktree 同时跑同一套库会互相打断**
   （实测症状：`Table 'llm_kit_test.agent_transcript_rounds' doesn't exist`、
   `Deadlock found when trying to get lock`、`canonical_rows_before` 计数漂移）。
-- `test:llm-kit` / `test:store-contract` **保持原样**（含各自的 `--test-skip-pattern`），
-  聚合入口沿用同一份 skip-pattern，不放宽也不扩大。
+- `test:llm-kit` / `test:store-contract` 与聚合入口的 skip-pattern 三处一致；issue #1323
+  （erix-agent 0.39）起统一为**空**（上游契约套件的可选 capability 格改为存在性守卫，
+  不再需要按用例名过滤）。要恢复过滤必须三处同改，守卫格在 `tests/quarantine-manifest.test.mjs`。
 
 ## 单元测试
 

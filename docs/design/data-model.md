@@ -96,6 +96,11 @@ CAS 一起退役，错误文案不再提版本）。`record_version` 列继续�
 
 索引：`PRIMARY KEY (run_id)`。`run-state` 语义继续不实现并接受 `degraded` 诊断。
 
+**上游变化（issue #1323，erix-agent 0.39.0）**：erix 0.33（#838）已退役 run snapshot
+（`saveRunSnapshot` / `loadLatestRunSnapshot` 不再是引擎 capability），本表因此是**双重的死表**
+（宿主没写方 + 上游没能力）；表仍**保留不 DROP**（零 DDL），`EXPECTED_UNIMPLEMENTED_CAPABILITIES`
+清单随之改为 0.39 实测的 recovery 写端口（`appendRecoveryRow` / `clearRecoveryRows`）。
+
 **当前状态（#1249，2026-11-02）：0 行、无写入方、刻意未用。** 复核：`grep -rn "llm_kit_run_checkpoint" lib/ server/`
 只有 DDL 与注释（零读写代码），库里该表 0 行。Eric 已裁定走 **B（正式承认 erix 可选 capability
 未实现是预期降级并降噪）**：**不补** run-snapshot / run-state 端口、**不动 DDL**——本表**保留**，

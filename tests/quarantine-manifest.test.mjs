@@ -101,16 +101,19 @@ test('symptom 必须是实跑报错首行，不许写猜测式措辞', () => {
   }
 });
 
-test('聚合入口的 skip-pattern 与 test:llm-kit / test:store-contract 逐字相同（不许放宽）', () => {
+test('skip-pattern 三入口逐字相同（issue #1323 / erix 0.39 起为空：不许再按用例名过滤）', () => {
+  // 反弱化口径不变：三个入口的 skip-pattern 必须逐字一致；区别是 0.39 上游契约套件
+  // 已删 run snapshot 族、run-state 族改成 capabilityPresent() 守卫 ⇒ 不再需要按用例名
+  // 过滤（过滤 = 真把用例从运行里摘掉且不留痕，见 scripts/run-tests.mjs 的 KNOWN_SKIP_PATTERN）。
+  assert.equal(KNOWN_SKIP_PATTERN, '', '聚合入口不应再按用例名过滤任何用例');
   for (const scriptName of ['test:llm-kit', 'test:store-contract']) {
     assert.ok(SCRIPTS[scriptName], `package.json 缺少 ${scriptName} 脚本（不许删）`);
     const pattern = readScriptSkipPattern(scriptName);
-    assert.ok(pattern, `${scriptName} 必须保留 --test-skip-pattern（不许放宽）`);
     assert.equal(
       pattern,
-      KNOWN_SKIP_PATTERN,
-      `${scriptName} 的 --test-skip-pattern 与 scripts/run-tests.mjs 的 KNOWN_SKIP_PATTERN 不一致：` +
-        '聚合入口继承同一口径，任何一侧放宽都会让本格变红',
+      null,
+      `${scriptName} 不应再带 --test-skip-pattern（实际=${JSON.stringify(pattern)}）；` +
+        '要过滤用例必须同时改 scripts/run-tests.mjs 的 KNOWN_SKIP_PATTERN 与本格',
     );
   }
 });

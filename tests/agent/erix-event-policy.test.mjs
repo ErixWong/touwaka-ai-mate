@@ -9,8 +9,17 @@
  *
  * 本文件钉死三件事：
  *   ① `run_outcome` 打 INFO 且终局字段齐全（含缺失字段不写假值、长 detail 截断到 500）；
- *   ② 显式白名单（`DELIBERATELY_IGNORED_ERIX_EVENT_TYPES`，6 种结构上不会发的）打 DEBUG + 计数；
- *   ③ **未知事件仍打 WARN**，保持 WARN 的 4 种仍 WARN——白名单是显式清单，不是「其他一律静默」。
+ *   ② 显式白名单（`DELIBERATELY_IGNORED_ERIX_EVENT_TYPES`，3 种结构上不会发的）打 DEBUG + 计数；
+ *   ③ **未知事件仍打 WARN**，保持 WARN 的几种仍 WARN——白名单是显式清单，不是「其他一律静默」。
+ *
+ * issue #1323（erix 0.39）跟版：
+ *   · 白名单 6 → 3：`continuity_written` / `continuity_write_failed` / `continuity_injection_skipped`
+ *     已随上游 0.35 删除（0.39 源码里零命中），留着清单条目只是一行永远不命中的死声明；
+ *   · `compaction_strategy_fallback` 0.39 里**名字还在事件 union、但没有发射点**（上游 0.35 #898
+ *     删了 `context.strategy` 名字形态、零 LLM 两档与库层机械兜底）⇒ 不再单列一条「保持 WARN」，
+ *     下面的「保持 WARN」格改为 3 种；它若哪天重现，会落 `default` 的 WARN，同样看得见；
+ *   · switch 新增 6 个 case（round_usage / history_block_budget / board_rejected /
+ *     store_folds_channel_absent / final_text_textualized_tool_call / user_turn_guard_unrecoverable）。
  *
  * 全部离线：只读本地源码 + 纯函数调用，不连库、不联网。
  *
@@ -148,39 +157,41 @@ test('run_outcome 长字符串字段（termination.detail / model）截断到 50
 
 // ── ② 显式白名单 ──────────────────────────────────────────────────────────────
 
-test('白名单 6 种打 DEBUG + 计数，且一条 WARN 都不打', () => {
+test('白名单 3 种打 DEBUG + 计数，且一条 WARN 都不打', () => {
   const { entries, logger } = createRecordingLogger();
   const onEvent = createErixEventHandler({ request_id: 'req_1255_ignored', logger });
 
   const whitelisted = [
-    'continuity_written',
-    'continuity_write_failed',
-    'continuity_injection_skipped',
     'final_guard_extend',
     'config_override_conflict',
     'resume_journal_skipped',
   ];
   assert.deepEqual([...DELIBERATELY_IGNORED_ERIX_EVENT_TYPES].sort(), [...whitelisted].sort());
+  // issue #1323：退役的 continuity 三兄弟已从清单删掉（上游 0.35 删了这族事件）。
+  for (const retired of ['continuity_written', 'continuity_write_failed', 'continuity_injection_skipped']) {
+    assert.equal(DELIBERATELY_IGNORED_ERIX_EVENT_TYPES.has(retired), false,
+      `${retired} 已退役，不应再在清单里`);
+  }
 
   for (const type of whitelisted) onEvent({ type, runId: 'run_ignored' });
   // 同一种再来一次：计数必须涨（这是「结构上不会发」这条推理被打破时的早期信号）。
-  onEvent({ type: 'continuity_written', runId: 'run_ignored' });
+  onEvent({ type: 'final_guard_extend', runId: 'run_ignored' });
 
-  assert.equal(entries.length, 7);
-  assert.deepEqual(entries.map(({ level }) => level), Array(7).fill('debug'));
+  assert.equal(entries.length, 4);
+  assert.deepEqual(entries.map(({ level }) => level), Array(4).fill('debug'));
   assert.equal(entries.filter(({ level }) => level === 'warn').length, 0);
   assert.deepEqual(
-    entries.slice(0, 6).map(({ fields }) => fields.type),
+    entries.slice(0, 3).map(({ fields }) => fields.type),
     whitelisted,
   );
-  for (const { fields } of entries.slice(0, 6)) {
+  for (const { fields } of entries.slice(0, 3)) {
     assert.equal(fields.event, 'erix.deliberately_ignored_event');
     assert.equal(fields.request_id, 'req_1255_ignored');
     assert.equal(fields.runId, 'run_ignored');
     assert.equal(fields.count, 1);
   }
-  assert.equal(entries[6].fields.type, 'continuity_written');
-  assert.equal(entries[6].fields.count, 2);
+  assert.equal(entries[3].fields.type, 'final_guard_extend');
+  assert.equal(entries[3].fields.count, 2);
 });
 
 // ── ③ 未知仍 WARN / 保持 WARN 的 4 种 ─────────────────────────────────────────
@@ -199,12 +210,13 @@ test('未知事件（引擎清单里不存在的 type）仍打 WARN —— 这�
   assert.doesNotMatch(JSON.stringify(entries), /sensitive body/);
 });
 
-test('保持 WARN 的 4 种（压缩/预算/元数据）仍打 WARN，没被白名单吃掉', () => {
+test('保持 WARN 的几种（压缩/预算/元数据）仍打 WARN，没被白名单吃掉', () => {
   const { entries, logger } = createRecordingLogger();
   const onEvent = createErixEventHandler({ request_id: 'req_1255_keep', logger });
 
+  // issue #1323：`compaction_strategy_fallback` 已从本格删除（0.39 无发射点，见文件头）；
+  // 它若重现就走 `default` 的 erix.unhandled_event WARN，同样看得见。
   const keepWarn = [
-    'compaction_strategy_fallback',
     'compaction_deferred',
     'budget_below_working_set',
     'model_metadata_missing',
@@ -214,8 +226,8 @@ test('保持 WARN 的 4 种（压缩/预算/元数据）仍打 WARN，没被白�
     onEvent({ type, runId: 'run_keep', detail: 'x'.repeat(1000) });
   }
 
-  assert.equal(entries.length, 4);
-  assert.deepEqual(entries.map(({ level }) => level), Array(4).fill('warn'));
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries.map(({ level }) => level), Array(3).fill('warn'));
   assert.deepEqual(entries.map(({ fields }) => fields.type), keepWarn);
   for (const { fields } of entries) assert.equal(fields.event, 'erix.unhandled_event');
 });
@@ -253,9 +265,11 @@ test('白名单常量与实现清单一致（加了 case 忘了从白名单删�
   const source = readFileSync(AGENT_LOOP_SOURCE, 'utf8');
   const caseTypes = [...source.matchAll(/case '([a-z_]+)':/g)].map(([, type]) => type);
 
-  // 实现面确实有 9 个 case（run_outcome + 原有 8；白名单是「switch 之前」的分流，
-  // 两者重叠 ⇒ 白名单会赢 ⇒ 静默丢日志）。
-  assert.equal(caseTypes.length, 9);
+  // 实现面确实有 15 个 case（run_outcome + 原有 8 + issue #1323 新增的 6 个：
+  // round_usage / history_block_budget / board_rejected / store_folds_channel_absent /
+  // final_text_textualized_tool_call / user_turn_guard_unrecoverable）；
+  // 白名单是「switch 之前」的分流，两者重叠 ⇒ 白名单会赢 ⇒ 静默丢日志。
+  assert.equal(caseTypes.length, 15);
   const overlap = caseTypes.filter((type) => DELIBERATELY_IGNORED_ERIX_EVENT_TYPES.has(type));
   assert.deepEqual(overlap, [], `白名单与 switch case 重叠：${overlap.join(',')}`);
 

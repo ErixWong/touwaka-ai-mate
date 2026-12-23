@@ -17,9 +17,15 @@
  *      ⇒ 以后有人新加一个导入却忘了登记，这里红；上游删了某个名字，①红。
  *
  * 版本范围事实（issue #1285 要求留痕，别照常识猜 caret）：
- *   `package.json` 写 `"erix-agent": "^0.31.0"` ⇒ npm semver 实测范围是 `>=0.31.0 <0.32.0`。
- *   **0.x 上的 caret 不放下一 minor**，`satisfies('0.31.0','^0.30.0') === false`，
- *   所以下一次跨 minor（0.32）**必须显式改范围**，不会自动跟版，也不会静默漂进来。
+ *   `package.json` 写 `"erix-agent": "^0.39.0"`（issue #1323 从 ^0.31.0 升上来）
+ *   ⇒ npm semver 实测范围是 `>=0.39.0 <0.40.0`。
+ *   **0.x 上的 caret 不放下一 minor**，`satisfies('0.39.0','^0.38.0') === false`，
+ *   所以下一次跨 minor（0.40）**必须显式改范围**，不会自动跟版，也不会静默漂进来。
+ *
+ * issue #1323（0.35 删名）：上游 0.35 已删 `createModelConfigResolver` 与
+ * `projectTranscriptForDisplay` 两个包根导出——宿主不再消费它们：前者在
+ * `lib/llm-kit-adapters/loop-bridge.js` 里就地实现了一份本地 resolver，后者逐字抄成
+ * `tests/helpers/erix-display-projection.mjs`。所以本表也跟着删了两条（不删就是僵尸条目）。
  *
  * 全部离线：只 import 包 + 读本地源码，不连库、不联网。
  *
@@ -46,15 +52,15 @@ const CONSUMED = {
   // —— 生产代码（lib/）——
   runToolLoop: 'function',                // lib/agent/agent-loop.js:25
   canonicalToOpenAIMessages: 'function',  // lib/agent/agent-loop.js:25 + lib/llm-kit-adapters/provider-adapter.js:29-32
-  canonicalToolsToOpenAI: 'function',     // lib/llm-kit-adapters/provider-adapter.js:29-32
+  canonicalToolsToOpenAI: 'function',     // lib/agent/agent-loop.js:25 + lib/llm-kit-adapters/provider-adapter.js:29-32
+  // issue #1323：折叠预算夹小要按上游 #1091 硬上限同口径扣工具定义 token（estimateToolDefinitionTokens 未导出，用同一对导出名自己算）
+  estimateTokens: 'function',             // lib/agent/agent-loop.js:25
   createBuiltinNotesTools: 'function',    // lib/tool-manager.js:31
-  createModelConfigResolver: 'function',  // lib/llm-kit-adapters/loop-bridge.js:2
   foldMessageRows: 'function',            // lib/llm-kit-adapters/transcript-store.js:89（导入即重命名 upstreamFoldMessageRows）
   isNoteRecord: 'function',               // lib/notes/notes-policy.js:12 + lib/notes/erix-notes-store-adapter.js:39
   NotesStoreError: 'class',               // lib/notes/db-note-record-store.js:31 + lib/notes/index.js:31（再导出）
   // —— 测试侧（tests/ / server/tests/）——
   appendUserTurn: 'function',             // tests/llm-kit-adapters/transcript-store-fastpath.test.mjs:33
-  projectTranscriptForDisplay: 'function', // tests/llm-kit-adapters/transcript-store-message-meta.test.mjs:29
   estimateMessageTokens: 'function',      // tests/llm-kit-adapters/loop-bridge.test.mjs:4
 };
 
@@ -119,7 +125,7 @@ function collectRootImports() {
   return { found, subpaths };
 }
 
-test('装载面：宿主消费的 11 个名字在当前 erix-agent 上仍可解析（上游删导出 ⇒ 这里红，不是运行时炸）', async () => {
+test('装载面：宿主消费的 9 个名字在当前 erix-agent 上仍可解析（上游删导出 ⇒ 这里红，不是运行时炸）', async () => {
   const entry = await import('erix-agent');
   const missing = Object.keys(CONSUMED).filter((name) => typeof entry[name] !== 'function');
   assert.deepEqual(

@@ -3,6 +3,15 @@
 > 状态：已实现（2026-11-03，分支 `feat/20261103-fold-strategy`，基于 master `39f3d2f` / erix-agent `0.30.0`）。
 > 用户裁决：**B —— 默认 `fold-llm`，且不加宿主侧降级处置**。
 
+> **状态更新（issue #1323，erix-agent 0.39.0）**：上游 0.35（#898 第二刀）删掉了
+> `context.strategy` 的名字形态、零 LLM 两档（`sliding-window` / `fold-statistical`）、库层机械兜底
+> （`compaction_strategy_fallback` 那条路径）以及对应的环境变量；本项目已随之**删除**
+> `ERIX_FOLDING_STRATEGY`、它的三值域与非法值报错，`buildFoldingContext` **不再输出 `strategy` 键**
+> ——引擎只剩内置 `fold-llm` 一档（摘要器仍由引擎用本次 run 的 provider 注入）。
+> 下文 §2 / §3 / §5 / §8 里关于三档与「一键回退环境变量」的内容是 0.30 时代的历史记录，
+> **当前行为以本块与 `lib/agent/folding-strategy.js` 文件头为准**；§4 的硬失败语义（裁决 B）不变，
+> 摘要器两层死线旋钮仍是 `ERIX_FOLD_SUMMARIZER_TIMEOUT_MS` / `ERIX_FOLD_SUMMARIZER_BUDGET_MS`。
+
 ## 1. 问题（改造前的现场）
 
 erix 路由（生产默认路径，`lib/agent/agent-loop.js` 的 `run()` 里 `ERIX_LOOP !== '0'` 就转

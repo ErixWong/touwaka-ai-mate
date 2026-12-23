@@ -11,38 +11,23 @@
  *         → 真实 MariaDB `llm_kit_test`
  * 这样跑出来的红/绿就是「上游判据 × 我们的实现」的真实差集，是阶段 2 的工作清单。
  *
- * ── 套件规模（0.29.0 实测）──────────────────────────────────────────────────────────
- * `grep -c '^  test(` node_modules/erix-agent/test/contract/transcript-store.js` = **26** 格，
- * 不是工单里写的 12 格（12 是 0.14 时代必需面的旧数；0.22 的 payload 冲突判据与 0.23 的
- * 折叠义务各自又追加了若干格）。本文件按实测 26 格记录。
+ * ── 套件规模（0.39.0 实测）──────────────────────────────────────────────────────────
+ * `grep -c '^  test(' node_modules/erix-agent/test/contract/transcript-store.js` = **26** 格。
  *
- * ── 排除清单与逐条理由（可选 capability 面，本项目**有意不实现**）─────────────────
- * 上游 #78 把能力分两级：必需面 = {appendRound, load}；run snapshot / run-state 为**可选**。
- * 本仓 README / store 文件头明确「run snapshot / run-state 有意不实现，引擎每方法发一条
+ * ── 可选 capability 面（本项目**有意不实现**）与 skip-pattern（issue #1323）──────────
+ * 上游 #78 把能力分两级：必需面 = {appendRound, load}；run-state / recovery / 折叠原始行读口
+ * 为**可选**。本仓 README / store 文件头明确「可选端口有意不实现，引擎每方法发一条
  * persistence_capability_degraded 诊断后跳过，run 正常执行」——这是**合法降级**。
- * 上游套件无条件调用这些可选方法，因此必须在**用例名层面**排除，而**不是**去实现一个假
- * snapshot / 假 run-state 来把告警压掉（那会把「未实现」伪装成「已实现」，比红更糟）。
  *
- * 排除方式：npm 脚本 `test:store-contract` 的 `--test-skip-pattern`（Node 22 原生过滤，
- * 被过滤的用例不执行、不计入 pass/fail），正则逐字列出下列 7 个用例名：
- *   1. `<label>: run snapshot 往返保真与 latest-only 覆盖语义`
- *      理由：调用 saveRunSnapshot/loadLatestRunSnapshot（可选 capability，未实现）。
- *   2. `<label>: run snapshot 未知 runId 返回 undefined`
- *      理由：同上。
- *   3. `<label>: run snapshot/run-state 多 runId 隔离`
- *      理由：调用 saveRunSnapshot/saveRunState/markRunState/loadRunState（可选，未实现）。
- *   4. `<label>: 新写入的 run-state 快照不包含终态 state`
- *      理由：调用 saveRunState/markRunState/loadRunState（可选，未实现）。
- *   5. `<label>: run snapshot/run-state 写失败向上抛出`
- *      理由：该格只把它自己注入的抛错桩再 assert.rejects 一遍，**完全不触达本 store 的任何
- *      实现**（它先 `store[method] = async () => { throw expected }`）。对我们的 store 零信息量，
- *      且语义上属于可选 run-state 面，一并排除；不拿它凑绿。
- *   6. `<label>: run-state 快照保真且终态独立读取`
- *      理由：调用 saveRunState/markRunState/loadRunState（可选，未实现）。
- *   7. `<label>: run-state 未知 runId 返回 undefined`
- *      理由：调用 loadRunState（可选，未实现）。
+ * erix-agent 0.39 的两处变化让 `--test-skip-pattern` **不再需要**（三个入口的 pattern 已清空）：
+ *   1. run snapshot 族（`saveRunSnapshot` / `loadLatestRunSnapshot`）已随 0.33 #838 退役，
+ *      上游套件里那 3 格不存在了；
+ *   2. 剩下的 run-state 4 格改成 `capabilityPresent(store, "runState", ...)` 守卫：store 没有
+ *      这些方法时**记账后早退**（不调可选方法、不失败），实现了才真断言并计数（issue #739
+ *      「能力守卫成对」）。所以 26 格全部照跑、0 格被过滤，实测全绿。
+ * 仍然**禁止**去实现假 run-state / 假 snapshot 来把降级日志压掉（那会把「未实现」伪装成「已实现」）。
  *
- * 除上述 7 格外，其余 **19 格全部照跑**，包括：
+ * 除可选 capability 面外，其余格覆盖：
  *   - 0.23 折叠义务 4 格（消息行折回载体 / 折叠幂等 / 「两份都留」守卫 / thinking+tool_use 块）；
  *   - 0.22 payload 冲突判据 4 格（同 payload 幂等 / 崩溃重跑幂等 / 异 payload 报冲突 /
  *     数组顺序 / 宿主未知字段 / roundKey 回落）；
@@ -55,9 +40,9 @@
  * **#1227 阶段 2 切片 B2 起 4 格红全转绿**，本文件与本目录的
  * `transcript-store-key-shape-matrix.test.mjs` 已并入 `test:llm-kit` 的文件清单 ⇒
  * 「上游改落盘形状时我们 CI 先红」真正接上了。
- * `test:store-contract` 脚本**保留**（只想跑这 33 格时用，不必等全套）。
- * 两个脚本共用**同一份** `--test-skip-pattern`（下面 7 个可选 capability 用例名）：
- * 缺了它，那 7 格会在 `test:llm-kit` 里以红出现——它们是**合法降级**，不是缺陷。
+ * `test:store-contract` 脚本**保留**（只想跑这 26 格时用，不必等全套）。
+ * 三个入口（`test:llm-kit` / `test:store-contract` / `scripts/run-tests.mjs`）的 skip-pattern
+ * 自 #1323 起统一为**空**（守卫格 `tests/quarantine-manifest.test.mjs` 钉死）。
  *
  * ── 禁止事项（本文件的设计约束）────────────────────────────────────────────────────
  * · 不放宽上游断言、不 skip、不改 lib/ 运行代码；
