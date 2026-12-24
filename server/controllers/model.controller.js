@@ -9,6 +9,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { THINKING_FORMATS, normalizeThinkingFormat } from '../../lib/llm-thinking-config.js';
 
 const ALLOWED_THINKING_FORMATS = THINKING_FORMATS;
@@ -146,7 +147,7 @@ class ModelController {
       }
 
       // 生成 ID
-      const id = Utils.newID(20);
+      const id = newId('ai_model');
 
       // 插入数据
       await this.AiModel.create({

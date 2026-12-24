@@ -7,6 +7,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op } from 'sequelize';
 import {
   buildQueryOptions,
@@ -159,7 +160,7 @@ class SolutionController {
         ctx.throw(400, 'Solution with this slug already exists');
       }
 
-      const id = Utils.newID(32);
+      const id = newId('solution');
       const solution = await this.Solution.create({
         id,
         name: data.name.trim(),
@@ -269,7 +270,7 @@ class SolutionController {
       const Task = this.db.getModel('task');
       
       // 创建任务
-      const taskId = Utils.newID(32);
+      const taskId = newId('task');
       const taskTaskId = Utils.newID(12);
       
       // 创建工作空间路径

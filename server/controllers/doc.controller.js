@@ -12,6 +12,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op, Sequelize } from 'sequelize';
 import fs from 'fs/promises';
 import path from 'path';
@@ -876,7 +877,7 @@ class DocController {
       const canWriteCollection = await this.collectionAccessService.canWrite(collection_id, userId);
       if (!canWriteCollection) ctx.throw(403, 'Only the owner can create document in this collection');
 
-      const docId = Utils.newID();
+      const docId = newId('document');
       const document = await this.models.DocDocument.create({
         id: docId,
         doc_type,
@@ -1477,7 +1478,7 @@ async createVersion(ctx) {
       if (!canWrite) ctx.throw(403, 'Write access denied');
 
       const run = await this.models.DocCompareRun.create({
-        id: Utils.newID(),
+        id: newId('doc_compare_run'),
         document_id,
         base_version_id,
         target_version_id,

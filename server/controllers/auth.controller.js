@@ -9,6 +9,7 @@ import { generateTokens, verifyRefreshToken } from '../middlewares/auth.js';
 import logger from '../../lib/logger.js';
 import { getSystemSettingService } from '../services/system-setting.service.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { EMAIL_REGEX, isValidUsername, usernameErrorHint } from '../services/user-validation.service.js';
 
 class AuthController {
@@ -353,7 +354,7 @@ class AuthController {
       }
 
       // 生成用户ID
-      const userId = Utils.newID();
+      const userId = newId('user');
 
       // 加密密码
       const passwordHash = await bcrypt.hash(password, 10);

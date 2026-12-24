@@ -8,6 +8,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import fsOriginal from 'fs';
 import path from 'path';
 import { getSkillPath, getSkillsPath } from '../../lib/paths.js';
@@ -377,7 +378,7 @@ class SkillController {
         }
 
         const newParam = await this.SkillParameter.create({
-          id: Utils.newID(32),
+          id: newId('skill_parameter'),
           skill_id: id,
           param_name: param.param_name.trim(),
           param_value: param.param_value || '',
@@ -534,7 +535,7 @@ class SkillController {
         raw: true,
       });
 
-      const skill_id = existing_skill?.id || Utils.newID(20);
+      const skill_id = existing_skill?.id || newId('skill');
       const is_update = !!existing_skill;
 
       // 生成 mark 字段：基于目录名生成，格式为小写字母、数字、连字符
@@ -669,7 +670,7 @@ class SkillController {
           }
 
           await this.SkillTool.create({
-            id: Utils.newID(20),
+            id: newId('skill_tool'),
             skill_id,
             name: tool_name,
             description: tool_desc || '',
@@ -1509,7 +1510,7 @@ class SkillController {
         }
 
         const newParam = await this.UserSkillParameter.create({
-          id: Utils.newID(32),
+          id: newId('user_skill_parameter'),
           user_id: userId,
           skill_id: id,
           param_name: param.param_name.trim(),

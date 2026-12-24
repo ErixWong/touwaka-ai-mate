@@ -6,6 +6,7 @@
  */
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op } from 'sequelize';
 import { buildPaginatedResponse } from '../../lib/query-builder.js';
 import { hasPreviewResult, parseOcrMetadata } from '../../lib/doc-ocr-utils.js';
@@ -101,7 +102,7 @@ class DocCollectionController {
       const finalDepartmentId = department_id || await this.getUserDepartmentId(userId);
       if (!finalDepartmentId) ctx.throw(400, 'department_id is required: user has no department');
 
-      const collectionId = Utils.newID();
+      const collectionId = newId('document_collection');
       const collection = await this.models.DocCollection.create({
         id: collectionId,
         name: name.trim(),

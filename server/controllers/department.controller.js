@@ -3,6 +3,7 @@
  */
 
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 
 class DepartmentController {
@@ -111,7 +112,7 @@ class DepartmentController {
         path = `${parent.path}${path}`;
       }
 
-      const id = Utils.newID();
+      const id = newId('department');
       await this.Department.create({
         id,
         name,
