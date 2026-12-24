@@ -785,8 +785,9 @@ async function getInitialData() {
       { id: modelIds.llama3, name: 'Llama 3.1', model_name: 'llama3.1', provider_id: providerIds.ollama, max_tokens: 4096, cost_per_1k_input: 0, cost_per_1k_output: 0 },
     ],
     users: [
-      // issue #1326 切片 3c：有序 ID，前缀 usr。下游 user_roles / user_profiles
-      // 取的是 data.users[i].id（同一份对象），不再二次生成。
+      // issue #1326 切片 3c：有序 ID，前缀 usr。下游只复用本对象里的值：
+      // user_roles 取 data.users[0].id / data.users[1].id（adminUserId / testUserId），
+      // user_profiles 在 init 阶段不插行（只建表）⇒ 不存在二次生成。
       { id: newId('user'), username: 'admin', email: 'admin@example.com', password_hash: defaultPassword, nickname: '管理员', status: 'active' },
       { id: newId('user'), username: 'test', email: 'test@example.com', password_hash: defaultPassword, nickname: '测试用户', status: 'active' },
       {
