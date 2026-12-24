@@ -1,4 +1,5 @@
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 import logger from '../../../../lib/logger.js';
 import { DEFAULT_JSON_OUTPUT_SCHEMA } from './config.service.js';
 
@@ -94,7 +95,7 @@ class RuleSetService {
   }
 
   async create(data, userId) {
-    const id = Utils.newID();
+    const id = newId('cfa_rule_set');
     const {
       rule_set_name,
       description = '',
@@ -186,7 +187,7 @@ class RuleSetService {
   }
 
   async createStage(ruleSetId, stage) {
-    const id = Utils.newID();
+    const id = newId('cfa_rule_stage');
     await this.db.execute(`
       INSERT INTO app_current_feature_rule_stages
       (id, rule_set_id, stage_code, stage_name, stage_order, stage_color, semantic_definition)

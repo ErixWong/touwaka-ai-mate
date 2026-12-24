@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 
 class LibraryService {
   constructor(db) {
@@ -128,7 +129,7 @@ class LibraryService {
       return existing;
     }
     
-    const id = Utils.newID(20);
+    const id = newId('els_library');
     await this.Library.create({
       id,
       name: '公共推荐库',
@@ -152,7 +153,7 @@ class LibraryService {
       return existing;
     }
     
-    const id = Utils.newID(20);
+    const id = newId('els_library');
     await this.Library.create({
       id,
       owner_user_id: userId,

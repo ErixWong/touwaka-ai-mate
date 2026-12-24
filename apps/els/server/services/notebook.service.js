@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 
 class NotebookService {
   constructor(db) {
@@ -79,7 +80,7 @@ class NotebookService {
       es: '西班牙语词本',
     };
     
-    const id = Utils.newID(20);
+    const id = newId('els_notebook');
     await this.Notebook.create({
       id,
       user_id: userId,
