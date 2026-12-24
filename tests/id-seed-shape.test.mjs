@@ -17,9 +17,16 @@
 //   2) 把 `lib/id.js` 里某个前缀登记改掉（例 `provider: 'prv'` → `'p'`）⇒ 断言按 `ID_PREFIXES`
 //      现值取前缀，故形状仍匹配，但「种子行前缀必须等于期望 kind 的前缀」那一格会红
 //      （我把 kind→前缀的期望也写死了，不让登记表单方面定义正确答案）。
-//   3) 生成器把主体宽度/字符集改坏（`ID_BODY_LENGTH` 或 `SAFE_CHARS` 被改）⇒ 写入回环那格红：
-//      探针行的 id 不再匹配 `[安全集]{20}`。
+//   3) 生成器把主体宽度/字符集改坏（`ID_BODY_LENGTH` 或 `SAFE_CHARS` 被改）⇒ 「静态对照」格当场红
+//      （它把 `lib/id.js` 导出的 SAFE_CHARS/ID_BODY_LENGTH 拼成正则字符串，与**写死的字面正则**比对），
+//      连库可用时「写入回环」那格也红（探针 id 不再匹配 `[安全集]{20}`）。
 //   4) 让新表种子漏掉一列（`providers.base_url` NOT NULL）⇒ 回环那格 INSERT 抛错即红。
+//
+// 【⚠ 使用限制（跑本档前必读，切片 4）】本档只有当 `DB_NAME` 指向**演练库**时才是闸：
+//   `DB_NAME` 若指向日常库 `touwaka_mate`，则连库那几格（五表形状/写入回环）**全 skip 且 exit 0**，
+//   看上去绿、实际什么都没验。⇒ 跑它必须显式 `DB_NAME=touwaka_verify1326`。
+//   （切片 4 把「静态对照」格拆成**不碰库的静态格**：它在这种跑法下仍必须 **PASS** 而不是 skip；
+//   「exit 0 但连库格全 skip」这个坑本身仍然存在，故本段写在文件头而不是靠人记。）
 //
 // 【teardown】探针行按主键 DELETE；连接 `end()`。库不 drop（本档不建库，见上）。
 import test, { after } from 'node:test';
@@ -49,6 +56,17 @@ const SEED_TABLES = [
   { table: 'ai_models', kind: 'ai_model' },
 ];
 
+// 写死的 kind → 前缀对照（切片 4 拆出的静态格专用）。**故意不从 ID_PREFIXES 推**：
+// 若答案取 `lib/id.js` 现值，该档就永远说不出前缀错了 ⇒ 正确性由被测方单方面定义。
+const SEED_KIND_PREFIXES = [
+  { kind: 'user', expectedPrefix: 'usr' },
+  { kind: 'role', expectedPrefix: 'rol' },
+  { kind: 'permission', expectedPrefix: 'perm' },
+  { kind: 'provider', expectedPrefix: 'prv' },
+  { kind: 'ai_model', expectedPrefix: 'mdl' },
+];
+
+// 由 `lib/id.js` **导出值**拼出的形状正则（静态对照格里与下面写死的字面正则比对）。
 const BODY_RE_SOURCE = `^[A-Za-z][A-Za-z0-9_]*_[${SAFE_CHARS}]{${ID_BODY_LENGTH}}$`;
 
 /** 探路：能不能连上（连不上 ⇒ 整档跳过，不算失败）。 */
@@ -105,31 +123,31 @@ test('种子行形状｜五张表逐行都匹配 `^<前缀>_[安全集]{20}`', a
   }
 });
 
-test('总体断言｜每张表「以前缀开头的行数」== 该表总行数（空表也算通过）', async (t) => {
-  if (skipIfAbsent(t)) return;
-  for (const { table, kind } of SEED_TABLES) {
-    const prefix = ID_PREFIXES[kind];
-    // 不用 `id LIKE 'usr\_%'`：那个下标要跟转义字符较劲（MySQL 里 `[_]` 不是字符类，
-    // `_` 是单字通配），直接取 id 在 JS 侧用同一个正则数，口径与上一格完全一致。
-    const [rows] = await connection.query(`SELECT id FROM \`${table}\``);
-    const total = rows.length;
-    const prefixed = rows.filter((r) => typeof r.id === 'string' && r.id.startsWith(`${prefix}_`)).length;
-    assert.equal(
-      prefixed,
-      total,
-      `${table}: 前缀 ${prefix}_ 的行数 ${prefixed} != 总行数 ${total}（有行仍是 legacy 形状？）`,
-    );
-    // 注：空表按任务口径算通过（上面等式对 0 行自然成立），故这里不再额外要求「必须有行」：
-    // “演练库到底灌没灌种子”由③的真机演练输出负责证明，不由本档把空表误判成红。
-  }
-});
+// 【已删的一格（切片 4）】原「以前缀开头的行数 == 该表总行数」：只比 `startsWith(prefix_)`，
+//   不查主体形状 ⇒ 是上面「逐行都匹配 `^<前缀>_[安全集]{20}`」的**弱化子集**（后者红它必红，反之不然），
+//   同一件事计两次功 ⇒ 审计后删掉，不拿它当独立覆盖。
 
-test('kind→前缀对照写死｜不被 ID_PREFIXES 单方面改写（变异 2）', async (t) => {
-  if (skipIfAbsent(t)) return;
-  assert.deepEqual(
-    SEED_TABLES.map(({ kind }) => [kind, ID_PREFIXES[kind]]),
-    [['user', 'usr'], ['role', 'rol'], ['permission', 'perm'], ['provider', 'prv'], ['ai_model', 'mdl']],
-    '种子行的 kind → 前缀对照变了：要么改前缀需主 agent 裁决，要么 kind 写错',
+// 测试自己写死的答案（不取 `lib/id.js` 现值）：安全集 31 字符（字母表去掉易混的 i/l/o，与库里
+// `ID_BASE === 31` 同值）+ 主体 20 字符。
+const EXPECTED_BODY_RE_SOURCE = '^[A-Za-z][A-Za-z0-9_]*_[23456789abcdefghjkmnpqrstuvwxyz]{20}$';
+
+test('静态对照｜kind→前缀 写死不被 ID_PREFIXES 单方面改写，形状正则由 lib/id.js 导出的字符集/宽度拼出后比对', () => {
+  // 本格**不碰数据库**（sync、不 skip、不 require DB）：无论 `DB_NAME` 指向哪里都必须真跑。
+  // 注入什么变异会红：
+  //   1) 改 `lib/id.js` 的某个前缀（例 `provider: 'prv'` → `'p'`）⇒ 对账里该 kind 两边对不上 ⇒ 红；
+  //   2) 改 SAFE_CHARS / ID_BODY_LENGTH ⇒ 由它们拼出的正则 ≠ 写死的字面正则 ⇒ 红
+  //      （比对两边来源不同，不是常量等于常量）。
+  for (const { kind, expectedPrefix } of SEED_KIND_PREFIXES) {
+    assert.equal(
+      ID_PREFIXES[kind],
+      expectedPrefix,
+      `kind ${kind} 的前缀变了：lib/id.js 现值 ${ID_PREFIXES[kind]} vs 测试写死 ${expectedPrefix}（改前缀需主 agent 裁决，或 kind 写错）`,
+    );
+  }
+  assert.equal(
+    BODY_RE_SOURCE,
+    EXPECTED_BODY_RE_SOURCE,
+    '形状正则与写死的字面期望不再同一：lib/id.js 的 SAFE_CHARS/ID_BODY_LENGTH 漂了 ⇒ 与存量 id 从此对不上账',
   );
 });
 
