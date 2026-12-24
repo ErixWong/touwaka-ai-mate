@@ -145,15 +145,107 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 
 ## ID 前缀登记
 
+主键前缀是**本仓唯一一份前缀账**，运行时载体在 `lib/id.js`（`ID_PREFIXES` + `newId(kind)`）；本节是它的文档镜像，判据钉在 `tests/id-contract.test.mjs`。
+
+- **生成器**：`lib/id.js` 的 `newId(kind)`，未登记的 kind 抛 `TypeError`（「新 id 必带类型前缀」是结构性的，不靠口头记得）。
+- **形状**：`<前缀>_<20 字符主体>`；主体 = 时间戳 9（31 进制毫秒，保序）+ 工位 1 + 同毫秒计数 10 = 9+1+10。总长 = 前缀 + `_` + 20，必须 ≤ 列宽 `varchar(32)`，装不下当场抛。
+- **工位**：主体第 10 个字符，来自环境变量 `TOUWAKA_ID_SLOT`（缺省 0）。本仓**没有 advisory lock 独占工位**，多实例部署必须逐实例给不同值；撞了后果是主键冲突，唯一性权威始终是数据库约束。
+- **id 不承担排序**：这里的「有序」只用于写入局部性与排查可读，排序另用时间列 / 显式 seq，不许让主键兼任排序键。
+- **业务 id ≠ 主键**（`docs/development/id-convention.md`）：`tasks.task_id` 是 12 位小写业务码，**不进登记表**；登记的是表主键。
+
+下表 72 条逐字取自工单 #1326 契约（「落在哪张表.哪一列」列已按主 agent 现验坐标，非盘点阶段二手坐标）。「切换」列记当前形态：`legacy` = 现仍由 `Utils.newID` 生成、切片 3 切 `newId()`；`待扩列` = 列宽尚未满足形状；`—` = 待按切换台账逐条落（见契约 §切换规则）。
+
+| 前缀 | kind | 落在哪张表.哪一列 | 切换 |
+|------|------|------------------|------|
+| `usr` | `user` | `users.id` | — |
+| `upr` | `user_profile` | `user_profiles.id` | — |
+| `exp` | `expert` | `experts.id` | — |
+| `sol` | `solution` | `solutions.id` | — |
+| `tsk` | `task` | `tasks.id` | — |
+| `top` | `topic` | `topics.id` | — |
+| `msg` | `chat_message` | `messages.id` | 待扩列 |
+| `req` | `chat_request` | `chat_requests.request_id`（64；被 `agent_*.request_id` / `llm_kit_run_checkpoint.run_id` 复制） | legacy：现 `req_`+newID，`req_` 待切 |
+| `arun` | `agent_run` | 兜底路径：`agent_run_`+20 | — |
+| `stcl` | `std_cleaning_run` | 兜底路径：standard-mgr 清洗 run | — |
+| `prv` | `provider` | `providers.id` | — |
+| `mdl` | `ai_model` | `ai_models.id` | — |
+| `skl` | `skill` | `skills.id` | — |
+| `skt` | `skill_tool` | `skill_tools.id` | — |
+| `skp` | `skill_parameter` | `skill_parameters.id` | — |
+| `usp` | `user_skill_parameter` | `user_skill_parameters.id` | — |
+| `rol` | `role` | `roles.id` | — |
+| `perm` | `permission` | `permissions.id` | — |
+| `dep` | `department` | `departments.id` | — |
+| `pos` | `position` | `positions.id` | — |
+| `kb` | `knowledge_base` | `knowledge_bases.id` | 本仓无活跃生成点（登记只为复活时强制走登记表） |
+| `kba` | `kb_article` | `kb_articles.id` | — |
+| `kbs` | `kb_section` | `kb_sections.id` | — |
+| `kbp` | `kb_paragraph` | `kb_paragraphs.id` | — |
+| `kbt` | `kb_tag` | `kb_tags.id` | — |
+| `att` | `attachment` | `attachments.id` | — |
+| `round` | `agent_round` | `agent_rounds.id` | legacy：现 `round_`+newID |
+| `atr` | `agent_transcript_round` | `agent_transcript_rounds.id` | legacy：现 `atr_`+newID |
+| `crs` | `cfa_rule_set` | `app_current_feature_rule_sets.id` | — |
+| `crg` | `cfa_rule_stage` | `app_current_feature_rule_stages.id` | — |
+| `cmr` | `contract_record` | `contract_v2_main_records.id` | — |
+| `cct` | `contract_content` | `app_contract_mgr_v2_content.content_id`（UNIQUE） | — |
+| `elb` | `els_library` | `app_els_libraries.id` | — |
+| `ewd` | `els_word` | `app_els_user_words.id` | — |
+| `esd` | `els_study_day` | `app_els_user_study_days.id` | — |
+| `ema` | `els_material` | `app_els_materials.id` | — |
+| `mcs` | `mcp_server` | `mcp_servers.id` | — |
+| `mcc` | `mcp_credential` | `mcp_credentials.id` | — |
+| `mtc` | `mcp_tools_cache` | `mcp_tools_cache.id` | — |
+| `doc` | `document` | `documents.id` | — |
+| `sr` | `doc_source_ref` | `documents.source_ref_id`（UNIQUE `uk_document_source` 成分） | — |
+| `dr` | `document_revision` | `document_revisions.id` | — |
+| `dc` | `document_collection` | `document_collections.id` | — |
+| `dol` | `doc_outline` | `document_outlines.id` | — |
+| `chk` | `document_chunk` | `document_chunks.id` | — |
+| `dpr` | `doc_process_run` | `doc_process_runs.id` | — |
+| `ocr` | `doc_ocr_result` | `doc_ocr_results.id` | — |
+| `oci` | `doc_ocr_image` | `doc_ocr_images.id` | — |
+| `dcr` | `doc_compare_run` | `doc_compare_runs.id` | — |
+| `dt` | `doc_tag` | `doc_tags.id` | — |
+| `dbi` | `doc_binding` | `app_doc_bindings.id` | — |
+| `mapp` | `mini_app` | `mini_apps.id`（`data.id \|\| 生成`：外部给了就用外部） | — |
+| `mar` | `mini_app_row` | `mini_app_rows.id`（`clientRecordId \|\| 生成`） | — |
+| `maf` | `mini_app_file` | `mini_app_files.id` | — |
+| `arec` | `app_record` | `app_invoice_mgr_records.id` / `app_contract_mgr_records.id` 等自治表 | — |
+| `ast` | `app_state` | `app_state.id` | — |
+| `arh` | `app_row_handler` | `app_row_handlers.id` | — |
+| `acr` | `app_clock_registry` | `app_clock_registry.id` | — |
+| `tkr` | `app_tick_run` | `app_tick_run.id` | ⚠ `atr` 已占用，不许复用 |
+| `tkl` | `app_tick_log` | `app_tick_log.id` | — |
+| `ent` | `app_enterprise` | `app_enterprise.id` | — |
+| `nr` | `note_record` | `note_record.id` | legacy：现 `nr_`+newID(20) |
+| `std` | `standard` | `app_standard.id` | — |
+| `sra` | `standard_ref_anchor` | `app_standard_ref_anchor.id` | — |
+| `ans` | `anchored_section` | `app_standard_anchored_section.id` | — |
+| `cno` | `contract_org_node` | `contract_v2_org_nodes.id` | — |
+| `crow` | `contract_row` | `contract_v2_versions.row_id` / `app_contract_mgr_v2_rows.row_id` / `app_doc_bindings.row_id`（一个 id 落三张表） | — |
+| `cvv` | `contract_version` | `contract_v2_versions.id` | — |
+| `enb` | `els_notebook` | `app_els_notebooks.id` | — |
+| `erv` | `els_review` | `app_els_user_reviews.id` | — |
+| `esp` | `els_preference` | `app_els_user_preferences.id` | — |
+| `muc` | `mcp_user_credential` | `mcp_user_credentials.id` | — |
+
+### 不许登记（`newId()` 管不到，登记反而误导）
+
+- **AUTO_INCREMENT 主键**：`chat_tool_calls.id`（自增 + UNIQUE `tool_use_id`）、`users.user_id`、`experts.expert_id`、`sessions.session_id`、`skills.skill_id`（int）。
+- **`chat_tool_calls.tool_use_id`**：值来自 provider，不由本仓生成。
+- **`expert_skills`**：无 `id` 列，复合主键。
+- **`memory_*`**：死代码，不登记。
+
+### 保留 `Utils.newID` 的内存前缀（非表主键，`lib/utils.js` 继续产）
+
+`evt_` / `run_` / `root_run_` / `child_run_` / `cfa_`（内存前缀），以及 SSE 首帧的 `msg_` + `Utils.newID(10)`（`lib/chat-service.js`，message_id，不落库）。另：`note_record.record_version` 是 LWW 写入令牌（issue #1203 起不再作并发判据，读回仅供调用方对账），**不是主键**，保留 `Utils.newID(20)`，不进登记表。这些都走 `Utils.newID`，与登记表不撞名。
+
+### 非表主键命名空间（保留历史条目，登记以避免前缀碰撞）
+
 | 前缀 | 用途 | 生成位置 |
 |------|------|----------|
-| `nr_` | `note_record.id`（Notes NoteRecord 行 ID） | `lib/notes/db-note-record-store.js`（`nr_` + `Utils.newID(20)`） |
 | `wm_` | Notes 笔记 key（工作记忆临时笔记，宿主 facade 写入） | `lib/psyche/psyche-manager.js`（`wm_<ts>_<random>`） |
-| `msg_` | 消息 ID（流式响应首 delta 的 message_id） | `lib/chat-service.js`（`msg_` + `Utils.newID(10)`） |
-| `round_` | `agent_rounds.id`（一次 LLM 调用一行，issue #1134） | erix adaptor 写入侧（T2 落地，`round_` + `Utils.newID`） |
-| `atr_` | `agent_transcript_rounds.id`（erix RoundRecord canonical 行 ID，issue #1156 Stage A） | erix adaptor 写入侧（Stage B 已接入：`atr_` + `Utils.newID`；读侧仍用 legacy，待 Stage C 切换；DDL 已落，见 §表登记 2） |
-| `tc_` | `chat_tool_calls` 关联实体 ID 预留（表主键为 provider call id `tool_use_id`，无前缀；`tc_` 预留给派生消息/聚合行的关联 ID，T2/T3 落地） | erix adaptor 写入侧（`tc_` + `Utils.newID`） |
-| `notes-v1:` | Notes scopeRef 命名空间（非表 ID，登记以避免前缀碰撞） | `lib/notes/notes-policy.js`（`buildNotesScopeRef`） |
+| `notes-v1:` | Notes scopeRef 命名空间（`buildNotesScopeRef(user_id, expert_id)` 派生 `notes-v1:<sha256-24>`，禁用 request_id/run_id） | `lib/notes/notes-policy.js` |
+| `tc_` | `chat_tool_calls` 关联实体 ID 预留（表主键为 provider call id `tool_use_id`，无前缀；`tc_` 预留给派生消息/聚合行的关联 ID，非表主键） | erix adaptor 写入侧（`tc_` + `Utils.newID`） |
 | `lsn_` | `memory_lesson.id`（记忆 lesson/pattern 行 ID，**设计中未落地**，见 `topics/memory/memory-model.md`） | 设计稿（实现时落 `lib/memory-lesson/`） |
-
-未加前缀的表 ID 默认使用 `Utils.newID(20)`（20 字符随机/时间混编）。
