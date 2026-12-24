@@ -80,8 +80,12 @@ const EXEMPT = new Set([
 
 // 切换前 `Utils.newID` 生产路径残留基线（任务给定）：
 const LEGACY_BASELINE_BEFORE_SWITCH = 149;
-// 本切片切换后**实测**的真实残留数（先测后钉，不是 149 也不是 0）：
-const LEGACY_MEASURED_AFTER_SWITCH = 49;
+// 切换后**实测**的真实残留数（先测后钉，不是 149 也不是 0）：
+//   切片 3b 执行体交回时是 49；主 agent 验收时又补切了一处真漏（`lib/memory-system.js:1456 generateTopicId()`
+//   写的是 `topics.id` 持久化主键，不是内存 id），降到 48。棘轮必须钉在**当前实测值**：
+//   钉在 49 会留 1 格余量，实测变异「把一处已切调用点退回 Utils.newID(20)」只红格 1/格 3，不红本格。
+//   复现口径见文件头的 grep（只数 `*.js`、丢注释行、丢 `scripts/upgrade-database.js`）。
+const LEGACY_MEASURED_AFTER_SWITCH = 48;
 
 test('格 1｜登记表 kind 真的接上了：每个非豁免 kind 在生产代码里都有 newId(kind)', () => {
   // 注入什么变异会红：把某个已接线调用点（例 `newId('task')`）改回 `Utils.newID(20)`，
