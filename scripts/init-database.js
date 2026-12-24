@@ -193,8 +193,8 @@ const TABLES = [
     occupation VARCHAR(128) COMMENT '职业',
     location VARCHAR(128) COMMENT '所在地',
     status ENUM('active', 'inactive', 'banned') DEFAULT 'active',
-    department_id VARCHAR(20) NULL COMMENT '所属部门',
-    position_id VARCHAR(20) NULL COMMENT '职位ID',
+    department_id VARCHAR(32) NULL COMMENT '所属部门',
+    position_id VARCHAR(32) NULL COMMENT '职位ID',
     invitation_quota INT DEFAULT 1 COMMENT '可生成的邀请码数量上限',
     invited_by INT DEFAULT NULL COMMENT '邀请记录ID（关联 invitation_usage.id）',
     preferences JSON,
@@ -389,7 +389,7 @@ const TABLES = [
   
   // 16. Knowledge_Bases 表（知识库）
   `CREATE TABLE IF NOT EXISTS knowledge_bases (
-    id VARCHAR(20) PRIMARY KEY,
+    id VARCHAR(32) PRIMARY KEY,
     name VARCHAR(255) NOT NULL,
     description TEXT,
     owner_id VARCHAR(32) NOT NULL COMMENT '创建者 user_id',
@@ -406,8 +406,8 @@ const TABLES = [
 
   // 17. KB_Articles 表
   `CREATE TABLE IF NOT EXISTS kb_articles (
-    id VARCHAR(20) PRIMARY KEY,
-    kb_id VARCHAR(20) NOT NULL COMMENT '所属知识库',
+    id VARCHAR(32) PRIMARY KEY,
+    kb_id VARCHAR(32) NOT NULL COMMENT '所属知识库',
     title VARCHAR(500) NOT NULL COMMENT '文章标题',
     summary TEXT COMMENT '文章摘要',
     source_type ENUM('upload', 'url', 'manual') DEFAULT 'manual' COMMENT '来源类型',
@@ -423,9 +423,9 @@ const TABLES = [
 
   // 21. KB_Sections 表
   `CREATE TABLE IF NOT EXISTS kb_sections (
-    id VARCHAR(20) PRIMARY KEY,
-    article_id VARCHAR(20) NOT NULL COMMENT '所属文章',
-    parent_id VARCHAR(20) DEFAULT NULL COMMENT '父节ID（自指向，形成无限层级）',
+    id VARCHAR(32) PRIMARY KEY,
+    article_id VARCHAR(32) NOT NULL COMMENT '所属文章',
+    parent_id VARCHAR(32) DEFAULT NULL COMMENT '父节ID（自指向，形成无限层级）',
     title VARCHAR(500) NOT NULL COMMENT '节标题',
     level INT DEFAULT 1 COMMENT '层级深度（1=章, 2=节, 3=小节...）',
     position INT DEFAULT 0 COMMENT '排序位置（同级内的顺序）',
@@ -441,8 +441,8 @@ const TABLES = [
 
   // 22. KB_Paragraphs 表
   `CREATE TABLE IF NOT EXISTS kb_paragraphs (
-    id VARCHAR(20) PRIMARY KEY,
-    section_id VARCHAR(20) NOT NULL COMMENT '所属节',
+    id VARCHAR(32) PRIMARY KEY,
+    section_id VARCHAR(32) NOT NULL COMMENT '所属节',
     title VARCHAR(500) COMMENT '段落标题（可选）',
     content TEXT NOT NULL COMMENT '段落内容',
     is_knowledge_point BIT(1) DEFAULT b'0' COMMENT '是否是知识点',
@@ -459,8 +459,8 @@ const TABLES = [
 
   // 23. KB_Tags 表
   `CREATE TABLE IF NOT EXISTS kb_tags (
-    id VARCHAR(20) PRIMARY KEY,
-    kb_id VARCHAR(20) NOT NULL COMMENT '所属知识库',
+    id VARCHAR(32) PRIMARY KEY,
+    kb_id VARCHAR(32) NOT NULL COMMENT '所属知识库',
     name VARCHAR(100) NOT NULL COMMENT '标签名',
     description VARCHAR(500) COMMENT '标签描述',
     article_count INT DEFAULT 0 COMMENT '关联文章数（缓存）',
@@ -472,8 +472,8 @@ const TABLES = [
 
   // 24. KB_Article_Tags 表（复合主键，无独立 id）
   `CREATE TABLE IF NOT EXISTS kb_article_tags (
-    article_id VARCHAR(20) NOT NULL COMMENT '文章ID',
-    tag_id VARCHAR(20) NOT NULL COMMENT '标签ID',
+    article_id VARCHAR(32) NOT NULL COMMENT '文章ID',
+    tag_id VARCHAR(32) NOT NULL COMMENT '标签ID',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (article_id, tag_id),
     FOREIGN KEY (article_id) REFERENCES kb_articles(id) ON DELETE CASCADE,
@@ -499,9 +499,9 @@ const TABLES = [
   
   // 29. Departments 表
   `CREATE TABLE IF NOT EXISTS departments (
-    id VARCHAR(20) PRIMARY KEY,
+    id VARCHAR(32) PRIMARY KEY,
     name VARCHAR(100) NOT NULL COMMENT '部门名称',
-    parent_id VARCHAR(20) NULL COMMENT '父部门ID',
+    parent_id VARCHAR(32) NULL COMMENT '父部门ID',
     path VARCHAR(255) NULL COMMENT '层级路径，如 /1/2/3',
     level INT DEFAULT 1 COMMENT '层级深度(1-4)',
     sort_order INT DEFAULT 0 COMMENT '同级排序',
@@ -517,9 +517,9 @@ const TABLES = [
 
   // 30. Positions 表
   `CREATE TABLE IF NOT EXISTS positions (
-    id VARCHAR(20) PRIMARY KEY,
+    id VARCHAR(32) PRIMARY KEY,
     name VARCHAR(100) NOT NULL COMMENT '职位名称',
-    department_id VARCHAR(20) NOT NULL COMMENT '所属部门',
+    department_id VARCHAR(32) NOT NULL COMMENT '所属部门',
     is_manager BIT(1) DEFAULT b'0' COMMENT '是否为负责人职位',
     sort_order INT DEFAULT 0 COMMENT '排序',
     description TEXT NULL COMMENT '职位描述',
