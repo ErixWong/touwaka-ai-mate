@@ -22,6 +22,7 @@ import Utils from '../lib/utils.js';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { SYSTEM_USER_USERNAME } from '../lib/system-account.js';
+import { newId } from '../lib/id.js';
 
 const DB_CONFIG = {
   host: process.env.DB_HOST || 'localhost',
@@ -743,27 +744,31 @@ async function getInitialData() {
   const systemPassword = crypto.randomBytes(48).toString('hex');
   const systemPasswordHash = await bcrypt.hash(systemPassword, 12);
 
-  // 生成Provider ID（使用newID）
+  // 生成Provider ID（issue #1326 切片 3c：有序 ID，前缀 prv）
+  // 一次生成、多处复用：下面 ai_models 种子按 providerIds.xxx 回填 provider_id，
+  // 所以这三行必须是「每个 provider 恰好一次 newId()」，不能在任何地方重新生成。
   const providerIds = {
-    openai: Utils.newID(20),
-    deepseek: Utils.newID(20),
-    ollama: Utils.newID(20),
+    openai: newId('provider'),
+    deepseek: newId('provider'),
+    ollama: newId('provider'),
   };
 
-  // 生成模型ID（使用newID）
+  // 生成模型ID（issue #1326 切片 3c：有序 ID，前缀 mdl）
   const modelIds = {
-    deepseekChat: Utils.newID(20),
-    deepseekReasoner: Utils.newID(20),
-    gpt4: Utils.newID(20),
-    gpt35: Utils.newID(20),
-    llama3: Utils.newID(20),
+    deepseekChat: newId('ai_model'),
+    deepseekReasoner: newId('ai_model'),
+    gpt4: newId('ai_model'),
+    gpt35: newId('ai_model'),
+    llama3: newId('ai_model'),
   };
 
-  // 生成角色ID（使用newID）
+  // 生成角色ID（issue #1326 切片 3c：有序 ID，前缀 rol）
+  // role_permissions 直接复用这三个变量值（见 initDatabase 里 roleIds.admin/roleIds.creator/user），
+  // 因此每个角色只有此处一次 newId()；creator/user 的权限另按 code 子查询，与本变量无关。
   const roleIds = {
-    admin: Utils.newID(20),
-    creator: Utils.newID(20),
-    user: Utils.newID(20),
+    admin: newId('role'),
+    creator: newId('role'),
+    user: newId('role'),
   };
 
   return {
@@ -780,10 +785,12 @@ async function getInitialData() {
       { id: modelIds.llama3, name: 'Llama 3.1', model_name: 'llama3.1', provider_id: providerIds.ollama, max_tokens: 4096, cost_per_1k_input: 0, cost_per_1k_output: 0 },
     ],
     users: [
-      { id: Utils.newID(20), username: 'admin', email: 'admin@example.com', password_hash: defaultPassword, nickname: '管理员', status: 'active' },
-      { id: Utils.newID(20), username: 'test', email: 'test@example.com', password_hash: defaultPassword, nickname: '测试用户', status: 'active' },
+      // issue #1326 切片 3c：有序 ID，前缀 usr。下游 user_roles / user_profiles
+      // 取的是 data.users[i].id（同一份对象），不再二次生成。
+      { id: newId('user'), username: 'admin', email: 'admin@example.com', password_hash: defaultPassword, nickname: '管理员', status: 'active' },
+      { id: newId('user'), username: 'test', email: 'test@example.com', password_hash: defaultPassword, nickname: '测试用户', status: 'active' },
       {
-        id: Utils.newID(20),
+        id: newId('user'),
         username: SYSTEM_USER_USERNAME,
         email: null,
         password_hash: systemPasswordHash,
@@ -937,7 +944,8 @@ async function initDatabase() {
         `INSERT INTO permissions (id, code, name, type, route_path, route_component, route_icon, sort_order)
          VALUES (?, ?, ?, 'menu', ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE name=VALUES(name), route_path=VALUES(route_path)`,
-        [Utils.newID(20), p.code, p.name, p.route_path, p.component, p.icon, p.order]
+        // 循环内逐行生成：每个权限一个新 id（切片 3c，前缀 perm）
+        [newId('permission'), p.code, p.name, p.route_path, p.component, p.icon, p.order]
       );
     }
 
@@ -956,7 +964,8 @@ async function initDatabase() {
       await connection.execute(
         `INSERT INTO permissions (id, code, name, type) VALUES (?, ?, ?, 'api')
          ON DUPLICATE KEY UPDATE name=VALUES(name)`,
-        [Utils.newID(20), code, name]
+        // 循环内逐行生成：每个权限一个新 id（切片 3c，前缀 perm）
+        [newId('permission'), code, name]
       );
     }
     console.log('  - permissions (menus & apis)');

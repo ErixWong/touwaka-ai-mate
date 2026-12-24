@@ -21,6 +21,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import Utils from '../lib/utils.js';
 import { SYSTEM_USER_USERNAME } from '../lib/system-account.js';
+import { newId } from '../lib/id.js';
 import {
   hasCanonicalNotesScopeRefs,
   migrateNotesScopeRefs,
@@ -4066,7 +4067,8 @@ const MIGRATIONS = [
          VALUES (?, ?, NULL, ?, ?, 'inactive')
          ON DUPLICATE KEY UPDATE username = VALUES(username)`,
         [
-          Utils.newID(20),
+          // issue #1326 切片 3c：有序 ID，前缀 usr（与 init-database.js 的系统用户种子同形状）
+          newId('user'),
           SYSTEM_USER_USERNAME,
           passwordHash,
           '系统机器人',
