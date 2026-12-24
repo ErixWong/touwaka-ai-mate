@@ -392,6 +392,10 @@ test("builds an erix loop with structured tool execution and canonical results",
       round: 1,
       runId: "run-bridge-1",
       reportPersistenceFailure: toolCalls[0].context.reportPersistenceFailure,
+      // erix-agent 0.39.1（上游 #1205/#1206）：工具上下文新增 additive 键
+      // `recallTools`（本轮工具面上命中的 recall_read / recall_ask 名字，每轮重算；
+      // 本测试工具面只有 echo ⇒ 空数组）。断言强度不降：仍是逐键 deepEqual。
+      recallTools: [],
     },
     signal: toolCalls[0].signal,
   });

@@ -17,9 +17,9 @@
  *      ⇒ 以后有人新加一个导入却忘了登记，这里红；上游删了某个名字，①红。
  *
  * 版本范围事实（issue #1285 要求留痕，别照常识猜 caret）：
- *   `package.json` 写 `"erix-agent": "^0.39.0"`（issue #1323 从 ^0.31.0 升上来）
- *   ⇒ npm semver 实测范围是 `>=0.39.0 <0.40.0`。
- *   **0.x 上的 caret 不放下一 minor**，`satisfies('0.39.0','^0.38.0') === false`，
+ *   `package.json` 写 `"erix-agent": "^0.39.1"`（issue #1323 从 ^0.31.0 升到 ^0.39.0，随后 0.39.1 补丁跟版）
+ *   ⇒ npm semver 实测范围是 `>=0.39.1 <0.40.0`。
+ *   **0.x 上的 caret 不放下一 minor**，`satisfies('0.39.1','^0.38.0') === false`，
  *   所以下一次跨 minor（0.40）**必须显式改范围**，不会自动跟版，也不会静默漂进来。
  *
  * issue #1323（0.35 删名）：上游 0.35 已删 `createModelConfigResolver` 与
