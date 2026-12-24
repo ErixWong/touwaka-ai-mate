@@ -1073,11 +1073,15 @@ async function initDatabase() {
     // 问题（它们 FK 引用的 documents / document_revisions / document_chunks 建在后面）
     // 而失败，那是 #1179 范围外的存量缺陷（已写进执行报告，本单不顺手改步骤顺序）。
     console.log('\nRunning incremental migrations after init (issue #1179)...');
-    const { upgrade } = await import('./upgrade-database.js');
+    const { upgrade, summarizeUpgradeOutcome } = await import('./upgrade-database.js');
     const upgradeResults = await upgrade([]);
     if (upgradeResults.failed.length > 0) {
-      const detail = upgradeResults.failed
-        .map(({ name, error }) => `    - ${name}: ${error}`)
+      // 清单文案用 summarizeUpgradeOutcome 的 detail（全仓只此一份 `步骤名: 错误` 实现），
+      // init 只加自己的缩进。仍不非 0 退出：空库上已知有会失败的步骤，见上方注释。
+      const detail = summarizeUpgradeOutcome(upgradeResults)
+        .detail
+        .split('\n')
+        .map(line => `    - ${line}`)
         .join('\n');
       console.error(
         `\n⚠️  init 收尾的 upgrade 有 ${upgradeResults.failed.length} 个步骤失败（建库本身已完成，`

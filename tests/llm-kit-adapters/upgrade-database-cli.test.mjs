@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 process.env.DB_USER ??= "test";
 process.env.DB_PASSWORD ??= "test";
 process.env.DB_NAME ??= "test";
 
-const { parseUpgradeOptions, runMigrationSteps } = await import(
+const { parseUpgradeOptions, runMigrationSteps, summarizeUpgradeOutcome } = await import(
   "../../scripts/upgrade-database.js"
 );
 
@@ -94,5 +97,146 @@ test("--step with --dry-run checks only the match and neither writes nor applies
     connection.statements.some(statement => WRITE_STATEMENT.test(statement)),
     false,
     "combined dry-run must never execute a DDL/DML statement",
+  );
+});
+
+// ==================== issue #1332：失败必须可见，且结果形状不变 ====================
+
+/**
+ * 三条假迁移不碰 connection（注入点自己决定要不要用），所以假 connection 只负责记账。
+ */
+function boomCheckMigration(name, message) {
+  return {
+    name,
+    async check() {
+      throw new Error(message);
+    },
+    async migrate() {},
+  };
+}
+
+function boomMigrateMigration(name, message) {
+  return {
+    name,
+    async check() {
+      return false; // false ⇒ 待执行
+    },
+    async migrate() {
+      throw new Error(message);
+    },
+  };
+}
+
+test("check 抛错与 migrate 抛错都进 failed，正常步骤照样进 applied（不连库）", async () => {
+  const connection = fakeConnection();
+  const migrations = [
+    boomCheckMigration("step check explodes", "boom in check"),
+    boomMigrateMigration("step migrate explodes", "boom in migrate"),
+    fakeMigration("healthy step"),
+  ];
+
+  const results = await runMigrationSteps(connection, { dryRun: false, migrations });
+
+  // 返回契约不得变：四个桶都必须在，失败只点名真的那两条。
+  assert.deepEqual(Object.keys(results).sort(), ["applied", "failed", "pending", "skipped"]);
+  assert.deepEqual(
+    results.failed.map(({ name }) => name),
+    ["step check explodes", "step migrate explodes"],
+  );
+  assert.deepEqual(
+    results.failed.map(({ error }) => error),
+    ["boom in check", "boom in migrate"],
+    "failed 必须带上错误文本，否则调用方无法报出到底为何失败",
+  );
+  assert.deepEqual(results.applied, ["healthy step"]);
+  assert.deepEqual(results.skipped, [], "失败不得污染 skipped");
+  assert.deepEqual(results.pending, []);
+});
+
+test("summarizeUpgradeOutcome: 全成功 ⇒ ok，含失败 ⇒ ok=false 且 detail 同时含步骤名与错误", () => {
+  const clean = { applied: ["a"], skipped: [], pending: [], failed: [] };
+  const cleanOutcome = summarizeUpgradeOutcome(clean);
+  assert.equal(cleanOutcome.ok, true);
+  assert.equal(cleanOutcome.failedCount, 0);
+  assert.equal(cleanOutcome.detail, "");
+
+  const dirty = {
+    applied: ["a"],
+    skipped: ["s"],
+    pending: [],
+    failed: [
+      { name: "step check explodes", error: "boom in check" },
+      { name: "step migrate explodes", error: "boom in migrate" },
+    ],
+  };
+  const dirtyOutcome = summarizeUpgradeOutcome(dirty);
+  assert.equal(dirtyOutcome.ok, false);
+  assert.equal(dirtyOutcome.failedCount, 2);
+  for (const fragment of [
+    "step check explodes",
+    "boom in check",
+    "step migrate explodes",
+    "boom in migrate",
+  ]) {
+    assert.ok(
+      dirtyOutcome.detail.includes(fragment),
+      `detail must carry "${fragment}", got: ${dirtyOutcome.detail}`,
+    );
+  }
+  assert.equal(dirtyOutcome.detail.split("\n").length, 2, "每个失败一行");
+  // 纯函数：不得改写调用方的结果对象
+  assert.equal(dirty.failed.length, 2);
+  assert.deepEqual(dirty.applied, ["a"]);
+});
+
+test("静态守卫：server/index.js 的升级调用处必须引用 failed（issue #1332）", () => {
+  const serverPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../server/index.js",
+  );
+  const lines = readFileSync(serverPath, "utf8").split(/\r?\n/);
+
+  const start = lines.findIndex(line => line.includes("await upgrade("));
+  assert.notEqual(start, -1, "server/index.js must keep calling upgrade()");
+  const end = lines.findIndex(
+    (line, index) => index > start && line.includes("Database schema is up to date"),
+  );
+  assert.notEqual(end, -1, "server/index.js upgrade call site looks unrecognisable");
+
+  const callSite = lines.slice(start, end + 1).join("\n");
+  assert.ok(
+    /failed/.test(callSite),
+    "the upgrade call site must look at the failed bucket, otherwise any step failure " +
+      "is reported as 'Database upgraded successfully' again (issue #1332)",
+  );
+});
+
+test("--dry-run 下 check() 抛错也进 failed，因而判定不 ok（issue #1332 评审项）", async () => {
+  const results = await runMigrationSteps(fakeConnection(), {
+    dryRun: true,
+    migrations: [
+      {
+        name: 'dry-run check explodes',
+        async check() {
+          throw new Error('boom in dry-run check');
+        },
+        async migrate() {
+          throw new Error('migrate must not run in dry-run');
+        },
+      },
+    ],
+  });
+
+  assert.deepEqual(results.applied, [], "dry-run 不得记 applied");
+  assert.deepEqual(results.pending, [], "check 抛错的步骤进不了 pending 清单");
+  assert.deepEqual(
+    results.failed.map(({ name, error }) => `${name}: ${error}`),
+    ["dry-run check explodes: boom in dry-run check"],
+    "dry-run 里 check 抛错必须留在 failed，否则 CLI 会以为无事发生",
+  );
+  assert.equal(
+    summarizeUpgradeOutcome(results).ok,
+    false,
+    "dry-run 有失败也必须判为不 ok（原注释「dry-run 下 failed 恒为 0」不成立，已改）",
   );
 });

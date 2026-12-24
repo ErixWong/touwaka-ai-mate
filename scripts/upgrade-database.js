@@ -2801,20 +2801,23 @@ const MIGRATIONS = [
   {
     name: 'app_invoice/contract extension tables FK migrate to autonomous tables',
     check: async (conn) => {
+      // issue #1331：库名不得硬编码。此前待查项把库名写死成默认库名，
+      // DB_NAME 不等于该默认名时 check 查的是别人的 schema ⇒ 恒判"已做过"，
+      // 本步骤在改名库上永不执行。库名一律取 DB_CONFIG.database（与 migrate() 同源）。
       const fks = [
-        { table: 'app_invoice_mgr_rows', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_invoice_mgr_items', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_content', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_rows', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_compares', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_compares', col: 'target_row_id', expectDb: 'touwaka_mate' },
+        { table: 'app_invoice_mgr_rows', col: 'row_id' },
+        { table: 'app_invoice_mgr_items', col: 'row_id' },
+        { table: 'app_contract_mgr_content', col: 'row_id' },
+        { table: 'app_contract_mgr_rows', col: 'row_id' },
+        { table: 'app_contract_mgr_compares', col: 'row_id' },
+        { table: 'app_contract_mgr_compares', col: 'target_row_id' },
       ];
       for (const fk of fks) {
         const [rows] = await conn.execute(`
           SELECT REFERENCED_TABLE_NAME
           FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
-        `, [fk.expectDb, fk.table, fk.col]);
+        `, [DB_CONFIG.database, fk.table, fk.col]);
         if (rows.length > 0 && rows[0].REFERENCED_TABLE_NAME === 'mini_app_rows') {
           return false;
         }
@@ -4505,6 +4508,29 @@ function parseUpgradeOptions(args = []) {
   return { dryRun, step };
 }
 
+/**
+ * issue #1332：把 upgrade 的结果收成一个“这次升级到底有没有失败”的结论。
+ *
+ * 为什么是个函数而不是“调用方自己看 results.failed”：三个调用方（CLI、server/index.js、
+ * init-database.js）以前各自处理（或不处理）failed，结果是步骤失败了外面照样打
+ * "Database upgraded successfully"。这里把判定和**失败清单文案**收为唯一一份。
+ *
+ * 纯函数，不连库、不打印、不改入参：`upgrade()` 的返回形状（applied/skipped/failed/pending）
+ * 一个字没改，本函数只是它的只读投影。
+ *
+ * @param {{failed?: Array<{name: string, error: string}>}} results runMigrationSteps/upgrade 的返回值
+ * @returns {{ok: boolean, failedCount: number, detail: string}} detail 为每行 `步骤名: 错误` 的多行文本
+ */
+function summarizeUpgradeOutcome(results) {
+  const failed = results?.failed ?? [];
+  const failedCount = failed.length;
+  return {
+    ok: failedCount === 0,
+    failedCount,
+    detail: failed.map(({ name, error }) => `${name}: ${error}`).join('\n'),
+  };
+}
+
 async function runMigrationSteps(
   connection,
   { dryRun = false, step, migrations = MIGRATIONS } = {},
@@ -4570,9 +4596,11 @@ async function runMigrationSteps(
     listedMigrations.forEach(name => console.log(`  - ${name}`));
   }
 
-  if (results.failed.length > 0) {
+  // 失败清单的文案只此一份（outcome.detail）；其他调用方拿同一字段自己拼前缀。
+  const outcome = summarizeUpgradeOutcome(results);
+  if (!outcome.ok) {
     console.log('\nFailed migrations:');
-    results.failed.forEach(({ name, error }) => console.log(`  - ${name}: ${error}`));
+    outcome.detail.split('\n').forEach(line => console.log(`  - ${line}`));
   }
 
   return results;
@@ -4677,10 +4705,24 @@ if (isMainModule) {
   const run = process.argv.includes('--dry-run-notes-scope-refs')
     ? previewNotesScopeRefMigration
     : upgrade;
-  run().catch(err => {
-    console.error(err);
-    process.exit(1);
-  });
+  run()
+    .then(result => {
+      // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
+      // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
+      // --dry-run 不等于 failed 恒为 0：`check()` 自己抛错也会进 failed（已有用例钉住），
+      // 那种情况本来就是“升级没跑成”，退出非 0 是对的。
+      if (!result || !Array.isArray(result.failed)) return;
+      const outcome = summarizeUpgradeOutcome(result);
+      if (!outcome.ok) {
+        console.error(`❌ 升级有 ${outcome.failedCount} 个步骤失败`);
+        outcome.detail.split('\n').forEach(line => console.error(`  - ${line}`));
+        process.exit(1);
+      }
+    })
+    .catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
 }
 
 export {
@@ -4690,4 +4732,5 @@ export {
   WIDEN_ID_COLUMNS,
   parseUpgradeOptions,
   runMigrationSteps,
+  summarizeUpgradeOutcome,
 };
