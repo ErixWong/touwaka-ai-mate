@@ -131,6 +131,55 @@ function findNarrowIdColumns(source) {
   return hits;
 }
 
+/**
+ * 从 upgrade-database.js 里截出 #1326 加宽步骤**自己的**源码区间（从 name: 起，到该步骤
+ * 收尾的行首 2 空格 `  },` 为止）。格 2 的源码断言只打在这段上，不再全文件匹配。
+ * 自带自证：截不出/过短就红，避免解析空转把断言变永真。
+ */
+function sliceWidenStepSource() {
+  const marker = "name: 'widen id columns to varchar(32) (#1326)'";
+  const start = UPGRADE_SOURCE.indexOf(marker);
+  assert.notEqual(start, -1, '找不到 #1326 加宽步骤的起始 name:');
+  const rest = UPGRADE_SOURCE.slice(start);
+  // 步骤对象在 MIGRATIONS 数组里缩进 2 空格，收尾是行首恰好两空格的 `},`（4 空格的 `    },` 不会命中）。
+  const end = rest.search(/^ {2}\},$/m);
+  assert.notEqual(end, -1, '找不到 #1326 加宽步骤的收尾（行首 2 空格的 `},`）');
+  const step = rest.slice(0, end);
+  assert.ok(step.includes(marker), '截出的步骤区间不含步骤名（解析异常）');
+  assert.ok(step.length > 500, `截出的步骤区间过短（${step.length} 字符），格 2 源码断言会空转`);
+  return step;
+}
+
+/**
+ * 表名 → [模型文件]：从 init-models.js 的 import 映射解析「在用」模型，再并入没被 import
+ * 的孤儿模型（如 knowledge_base.js，仍映射同一张表）。表名一律取模型文件自己声明的 tableName，
+ * 不靠文件名猜。
+ */
+function collectModelsByTable() {
+  const initSrc = read('models/init-models.js');
+  const files = new Set();
+  const importRe = /import\s+\w+\s+from\s+["']\.\/(.?[\w.-]+\.js)["']/g;
+  for (let m; (m = importRe.exec(initSrc)) !== null; ) files.add(`models/${m[1]}`);
+  for (const f of readdirSync(`${REPO_ROOT}models`)) {
+    if (f.endsWith('.js') && f !== 'init-models.js') files.add(`models/${f}`);
+  }
+  const byTable = new Map();
+  for (const rel of files) {
+    const t = read(rel).match(/tableName:\s*['"](\w+)['"]/);
+    if (!t) continue;
+    if (!byTable.has(t[1])) byTable.set(t[1], []);
+    byTable.get(t[1]).push(rel);
+  }
+  return byTable;
+}
+
+/** 模型文件里某属性首行 type 声明：`<attr>: {` 换行后紧跟 `type: DataTypes.<X>(<n>)`。 */
+function modelAttrType(source, attr) {
+  return source.match(
+    new RegExp('^\\s*' + attr + ':\\s*\\{\\s*type:\\s*DataTypes\\.(\\w+)(?:\\((\\d+)\\))?', 'm'),
+  );
+}
+
 // ==================== 采集器自证（否则断言可能空转） ====================
 
 test('采集器自证：扫到的是三处建表源、且 allowlist 那四列确实被采到（解析没漏）', () => {
@@ -207,18 +256,22 @@ test('格 2：upgrade 新增的幂等加宽步骤显式列出全部 32 列，且
   );
 
   // (b) 加宽步骤本体必须真的在源码里存在（不只是导出了一个数组）。
+  //     (b)(c) 的源码断言只打在**本步骤自己的源码区间**上：全文件匹配会把别处旧步骤同名的
+  //     `finally { SET FOREIGN_KEY_CHECKS = 1 }` 也算进来——实测把本步骤恢复动作移出 finally
+  //     （语法仍合法）后，全文件匹配仍绿；限定区间后才会红。
+  const stepSrc = sliceWidenStepSource();
   assert.match(
-    UPGRADE_SOURCE,
+    stepSrc,
     /name:\s*'widen id columns to varchar\(32\) \(#1326\)'/,
     'upgrade-database.js 里缺少 #1326 的加宽迁移步骤',
   );
   // 逐列幂等：宽度 <32 才 ALTER，且真的发 MODIFY COLUMN。
-  assert.match(UPGRADE_SOURCE, /MODIFY COLUMN \\`\$\{column\}\\` VARCHAR\(32\)/, '加宽步骤没有真的发 MODIFY COLUMN ... VARCHAR(32)');
-  assert.match(UPGRADE_SOURCE, /CHARACTER_MAXIMUM_LENGTH < 32/, 'check 没有按宽度 <32 判定（非幂等）');
+  assert.match(stepSrc, /MODIFY COLUMN \\`\$\{column\}\\` VARCHAR\(32\)/, '加宽步骤没有真的发 MODIFY COLUMN ... VARCHAR(32)');
+  assert.match(stepSrc, /CHARACTER_MAXIMUM_LENGTH < 32/, 'check 没有按宽度 <32 判定（非幂等）');
 
   // (c) FK 锁死：整步必须成对开关外键检查，且恢复在 finally 里（异常也恢复）。
-  assert.match(UPGRADE_SOURCE, /SET FOREIGN_KEY_CHECKS = 0/, '加宽步骤没有先 SET FOREIGN_KEY_CHECKS = 0');
-  assert.match(UPGRADE_SOURCE, /finally\s*\{[\s\S]*?SET FOREIGN_KEY_CHECKS = 1/, 'FOREIGN_KEY_CHECKS = 1 必须放在 finally 里，异常时也要恢复');
+  assert.match(stepSrc, /SET FOREIGN_KEY_CHECKS = 0/, '加宽步骤没有先 SET FOREIGN_KEY_CHECKS = 0');
+  assert.match(stepSrc, /finally\s*\{[\s\S]*?SET FOREIGN_KEY_CHECKS = 1/, 'FOREIGN_KEY_CHECKS = 1 必须放在 finally 里，异常时也要恢复');
 
   // (d) 每一列都必须真的进入这张表：以 MODIFY 由 WIDEN_ID_COLUMNS 驱动，等价于逐列覆盖。
   for (const key of EXPECTED_WIDEN_COLUMNS) {
@@ -228,6 +281,19 @@ test('格 2：upgrade 新增的幂等加宽步骤显式列出全部 32 列，且
       `${key} 没有被加宽步骤列出，已装库升不上去（${key} 仍会是 VARCHAR(20)）`,
     );
   }
+
+  // (e) 收尾断言（防半途失败永久丢 FK）：重建之后必须逐条 fkConstraintExists 收集缺失，
+  //     任何一条不在就 throw。注入变异：删掉这段收尾断言 / 把 throw 去掉 → 本格红。
+  assert.match(
+    stepSrc,
+    /for \(const f of fkList\) \{\s*if \(!\(await fkConstraintExists\(conn, f\.name\)\)\) missingFks\.push/,
+    '收尾断言缺失：重建 FK 后必须逐条 fkConstraintExists 收集缺失外键（否则半途失败会静默丢外键）',
+  );
+  assert.match(
+    stepSrc,
+    /missingFks\.length > 0[\s\S]*?throw new Error/,
+    '收尾断言缺失：发现缺失外键必须 throw，否则重跑直接 Skipped、被 DROP 的外键永不补回',
+  );
 });
 
 // ==================== 格 3：列宽 32 与生成器上限钉成同一件事 ====================
@@ -243,5 +309,48 @@ test('格 3：ID_MAX_LENGTH === 32，且最长前缀 + 1 分隔符 + 20 主体 �
   assert.ok(
     required <= ID_MAX_LENGTH,
     `最长前缀 ${JSON.stringify(longest)}（${longest.length}）+ 分隔符 + ${ID_BODY_LENGTH} = ${required} > ID_MAX_LENGTH ${ID_MAX_LENGTH}，列宽装不下`,
+  );
+});
+
+// ==================== 格 4：models/ 必须与加宽后的 DDL 同宽（防下次漂） ====================
+
+test('格 4：32 个加宽列在对应模型文件里必须已是 STRING(32)，不得仍是 STRING(20)/CHAR(20)', () => {
+  // 背景：测试库 llm_kit_test 的表是 models/ 经 Sequelize sync() 建的，不走 init/upgrade；
+  // 模型里仍写 STRING(20) ⇒ 切片 3 主键换成 24–25 字符后测试库直接装不下。
+  // 注入变异会红：把上面 32 列中任一处改回 STRING(20)/CHAR(20)；或把某列属性改名/删除（
+  // 报“没找到该属性”）；解析空转则由下面的采集器自证先红。
+  const byTable = collectModelsByTable();
+
+  // 采集器自证（防解析空转把断言变永真）：knowledge_bases 必须解析出两份模型（在用+孤儿），
+  // 且 32 列涉及的每张表都要能解析到至少一份模型文件。
+  const kb = byTable.get('knowledge_bases') || [];
+  assert.ok(kb.includes('models/knowledge_basis.js'), '解析漏了在用的 knowledge_basis.js');
+  assert.ok(kb.includes('models/knowledge_base.js'), '解析漏了孤儿重复的 knowledge_base.js（两份都要覆盖）');
+  for (const t of [...new Set(EXPECTED_WIDEN_COLUMNS.map((k) => k.split('.')[0]))]) {
+    assert.ok((byTable.get(t) || []).length >= 1, `表 ${t} 没解析到任何模型文件，格 4 会空转`);
+  }
+
+  const violations = [];
+  for (const key of EXPECTED_WIDEN_COLUMNS) {
+    const [table, column] = key.split('.');
+    const filesForTable = byTable.get(table) || [];
+    assert.ok(filesForTable.length >= 1, `${key}：表 ${table} 无模型文件`);
+    for (const rel of filesForTable) {
+      const mt = modelAttrType(read(rel), column);
+      if (!mt) {
+        violations.push(`${key} @ ${rel}：没找到属性 ${column} 的 type 声明（可能被改名/删除）`);
+        continue;
+      }
+      const typeName = mt[1];
+      const width = Number(mt[2]);
+      if ((typeName === 'STRING' || typeName === 'CHAR') && width < 32) {
+        violations.push(`${rel} 的属性 ${column} 仍是 ${typeName}(${width})，应为 STRING(32)`);
+      }
+    }
+  }
+  assert.deepEqual(
+    violations,
+    [],
+    'models/ 与加宽后的 DDL 不同宽（切片 3 主键会装不下）：\n' + violations.map((v) => '  ' + v).join('\n'),
   );
 });
