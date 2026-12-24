@@ -5,7 +5,7 @@ export default class attachment extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true,
       comment: "附件唯一ID（Utils.newID生成）"

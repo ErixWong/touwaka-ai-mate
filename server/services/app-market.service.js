@@ -1,5 +1,6 @@
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op } from 'sequelize';
 import fs from 'fs/promises';
 import path from 'path';
@@ -620,7 +621,7 @@ class AppMarketService {
     const Utils = await import('../../lib/utils.js');
     
     await this.models.AppClockRegistry.create({
-      id: Utils.default.newID(20),
+      id: newId('app_clock_registry'),
       app_id: appId,
       tick_script: null,
       is_active: true
@@ -676,7 +677,7 @@ class AppMarketService {
     }
     
     await this.models.AppClockRegistry.create({
-      id: Utils.default.newID(20),
+      id: newId('app_clock_registry'),
       app_id: appId,
       tick_script: null,
       is_active: true
@@ -725,7 +726,7 @@ class AppMarketService {
       }
       
       await this.models.AppState.create({
-        id: Utils.newID(20),
+        id: newId('app_state'),
         app_id: appId,
         name: state.name,
         label: state.label,
@@ -824,7 +825,7 @@ class AppMarketService {
         // 插入数据库记录
         // 不能直接使用 `${appId}-${handlerName}` 作为主键，app_row_handlers.id 仅有 VARCHAR(32)
         // 某些 app / handler 组合名会超长，导致安装失败。
-        const handlerId = Utils.newID(32);
+        const handlerId = newId('app_row_handler');
         await this.models.AppRowHandler.create({
           id: handlerId,
           name: handlerName,

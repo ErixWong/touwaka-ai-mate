@@ -7,6 +7,7 @@
  */
 
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 import fs from 'fs/promises';
 import { createReadStream } from 'fs';
@@ -198,7 +199,7 @@ class TaskController {
 
       const userId = ctx.state.session.id;
       const taskId = this.generateTaskId();
-      const id = Utils.newID(20);
+      const id = newId('task');
 
       // 创建工作空间目录
       const workspacePath = await this.createWorkspaceDirectories(userId, taskId);

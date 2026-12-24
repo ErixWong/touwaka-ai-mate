@@ -14,6 +14,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { getSystemSettingService } from '../services/system-setting.service.js';
 import { getPermissionService } from '../services/permission.service.js';
 
@@ -843,7 +844,7 @@ class StreamController {
       const topic_id = requestedTopicId || await this.getOrCreateActiveTopic(user_id, expert_id, normalizedTaskDbId);
 
       // 创建 request_id（一次流式生成请求的唯一标识）
-      const request_id = `req_${Utils.newID(16)}`;
+      const request_id = newId('chat_request');
 
       await this._createRequestRecord({
         request_id,
@@ -953,7 +954,7 @@ class StreamController {
         return;
       }
 
-      const newRequestId = `req_${Utils.newID(16)}`;
+      const newRequestId = newId('chat_request');
       const retryRecord = await this._createRequestRecord({
         request_id: newRequestId,
         original_request_id: originalRequest.request_id,
@@ -1404,7 +1405,7 @@ class StreamController {
     }
 
     // 创建新 Topic，使用 Utils.newID() 生成 ID
-    const topic_id = Utils.newID(20);
+    const topic_id = newId('topic');
     await this.Topic.create({
       id: topic_id,
       user_id,

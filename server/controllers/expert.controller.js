@@ -21,6 +21,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { getSystemSettingService } from '../services/system-setting.service.js';
 import {
   MAX_TOOL_ROUNDS_MIN,
@@ -201,7 +202,7 @@ class ExpertController {
       // 获取系统默认配置
       const llmDefaults = await this.systemSettingService.getLLMDefaults();
 
-      const id = Utils.newID(20);
+      const id = newId('expert');
 
       // 创建专家（使用系统默认值作为回退）
       // 注意：knowledge_config 不再写入，旧自动预检索路径已退场（Round 04）

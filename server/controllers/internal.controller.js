@@ -10,6 +10,7 @@
 
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { verifyAgentDelegationIntegrity } from '../../lib/agent/agent-delegation-integrity.js';
 import { getPermissionService } from '../services/permission.service.js';
 import { ResidentCapabilityError } from '../../lib/resident-capability-executor.js';
@@ -89,7 +90,7 @@ class InternalController {
 
       // 4. 插入消息
       let messageId;
-      messageId = Utils.newID(20);
+      messageId = newId('chat_message');
       await this.Message.create({
         id: messageId,
         topic_id: null,
@@ -448,7 +449,7 @@ class InternalController {
     }
 
     // 创建新 Topic
-    const topic_id = Utils.newID(20);
+    const topic_id = newId('topic');
     await this.Topic.create({
       id: topic_id,
       user_id,

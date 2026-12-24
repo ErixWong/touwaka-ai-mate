@@ -1,5 +1,6 @@
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op, Sequelize } from 'sequelize';
 import { pathToFileURL } from 'url';
 import fs from 'fs/promises';
@@ -263,7 +264,7 @@ class MiniAppService {
     
     try {
       // 使用前端提供的 ID 或生成新 ID
-      const rowId = clientRecordId || Utils.newID(20);
+      const rowId = clientRecordId || newId('mini_app_row');
       logger.info(`[MiniAppService] Creating row with id=${rowId}, data=${JSON.stringify(data).substring(0, 100)}`);
       
       // 序列化 data 为字符串（模型 getter/setter 会处理）
@@ -311,7 +312,7 @@ class MiniAppService {
         logger.info(`[MiniAppService] Creating ${attachmentIds.length} file associations`);
         for (const attId of attachmentIds) {
           await this.models.MiniAppFile.create({
-            id: Utils.newID(20),
+            id: newId('mini_app_file'),
             record_id: record.id,
             app_id: appId,
             attachment_id: attId,
@@ -517,7 +518,7 @@ async batchUpload(appId, userId, attachmentIds) {
       const data = {};
 
       const record = await this.models.MiniAppRow.create({
-        id: Utils.newID(20),
+        id: newId('mini_app_row'),
         app_id: appId,
         user_id: userId,
         data,
@@ -526,7 +527,7 @@ async batchUpload(appId, userId, attachmentIds) {
       });
 
       await this.models.MiniAppFile.create({
-        id: Utils.newID(20),
+        id: newId('mini_app_file'),
         record_id: record.id,
         app_id: appId,
         attachment_id: attId,
@@ -1467,7 +1468,7 @@ ${JSON.stringify(listB, null, 2)}
 
     const status = await this.getAppInitialState(appId);
     const dataStr = typeof data === 'object' ? JSON.stringify(data) : data;
-    const rowId = clientRecordId || Utils.newID(20);
+    const rowId = clientRecordId || newId('app_record');
     const config = this.getAutonomousAppConfig(appId);
 
     if ((appId === 'invoice-mgr' || appId === 'contract-mgr') && attachmentIds.length === 0) {
@@ -1600,7 +1601,7 @@ ${JSON.stringify(listB, null, 2)}
           continue;
         }
 
-        const recordId = Utils.newID(20);
+        const recordId = newId('app_record');
 
         if (appId === 'invoice-mgr') {
           await this.db.sequelize.query(config.insertSql, {

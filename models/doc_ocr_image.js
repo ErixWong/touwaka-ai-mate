@@ -20,7 +20,7 @@ export default class doc_ocr_image extends Model {
       }
     },
     attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "图片附件ID",
       references: {

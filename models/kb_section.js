@@ -5,12 +5,12 @@ export default class kb_section extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true
     },
     article_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "所属文章",
       references: {
@@ -19,7 +19,7 @@ export default class kb_section extends Model {
       }
     },
     parent_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "父节ID（自指向，形成无限层级）",
       references: {

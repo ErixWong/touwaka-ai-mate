@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 
 const REVIEW_STAGES = ['D0', 'D1', 'D3', 'D7', 'D15', 'D30', 'D60', 'mastered'];
 const STAGE_DAYS = { D0: 1, D1: 1, D3: 3, D7: 7, D15: 15, D30: 30, D60: 60 };
@@ -142,7 +143,7 @@ class ReviewService {
       const stageAfter = this._getNextStage(stageBefore, result.is_correct, result.self_rating);
       const nextReviewAt = this._getNextReviewAt(stageAfter);
       
-      const reviewId = Utils.newID(20);
+      const reviewId = newId('els_review');
       await this.Review.create({
         id: reviewId,
         user_id: userId,

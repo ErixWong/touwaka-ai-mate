@@ -3,6 +3,7 @@
  */
 
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 
 class PositionController {
@@ -54,7 +55,7 @@ class PositionController {
         return;
       }
 
-      const id = Utils.newID();
+      const id = newId('position');
       await this.Position.create({
         id,
         name,

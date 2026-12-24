@@ -96,14 +96,30 @@ articles.value = response.items || [];  // response 已经是 data 内的对象
 
 ---
 
-## ⚠️ 强制：Utils.newID()
+## ⚠️ 强制：主键 ID 用 `lib/id.js` 的 `newId(kind)`
 
-所有数据库主键必须使用 `Utils.newID()` 生成，**禁止**自增 ID：
+所有**新写**的数据库主键必须用 `lib/id.js` 的 `newId(kind)` 生成，**禁止**自增 ID，也**禁止**再直接
+调 `Utils.newID(length)` 造主键（`Utils.newID` 现只保留给非落库的内存 id / 令牌 / SSE 占位等，见工单 #1326）：
 
 ```javascript
-const id = Utils.newID();  // 返回如：ym2zbgr7ocdkkgy3wivj
-const id = Utils.newID(20);  // 指定长度
+import { newId } from '../lib/id.js';   // 命名导出；app 子目录里相对路径深度不同，按实际层级写
+
+const id = newId('user');        // => usr_<20 字符主体>
+const runId = newId('app_tick_run'); // => tkr_<20 字符主体>
 ```
+
+规则：
+
+- **未登记的 kind 会抛**：`newId('no_such_kind')` 抛 `TypeError`（消息含「前缀未登记」），不猜、不退回无前缀。
+  新表要先在 `lib/id.js` 的 `ID_PREFIXES` 加一行。
+- **主键列一律 `VARCHAR(32)`**：形状是 `<前缀>_<20 字符主体>`（主体 = 31 进制时间戳 9 + 工位 1 + 同刻计数 10，
+  去掉 `0/o/1/i/l`，字典序 = 生成序）。前缀 + `_` + 20 装不进 32 时生成器当场抛，不交给数据库截断。
+- **工位 `TOUWAKA_ID_SLOT`**：主体第一位是工位数字，缺省 0。本仓**没有** advisory lock 独占工位，
+  **多实例部署必须逐实例显式给不同的 `TOUWAKA_ID_SLOT`**（0..30），否则同毫秒可能撞主键。
+- **业务 id ≠ 主键**：`tasks.task_id` 是 12 位小写业务码、`note_record.record_version` 是 LWW 令牌，
+  都不是主键，也不走 `newId(kind)`，别把它们当主键生成点切。
+- **唯一前缀账**：全部前缀见 `docs/design/data-model.md` §ID 前缀登记（指向 `lib/id.js` 的 `ID_PREFIXES`，本仓只此一份）。
+- id **不承担业务排序**（排序键另设时间列 / 显式 seq），「有序」只服务写入局部性与排查可读。
 
 ---
 

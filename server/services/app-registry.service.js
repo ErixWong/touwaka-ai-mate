@@ -1,5 +1,6 @@
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import AppRuntimeLoader from '../../lib/app-runtime-loader.js';
 import fs from 'fs/promises';
 import fsSync from 'fs';
@@ -227,7 +228,7 @@ async getAppWithRuntime(appId) {
     const config = normalizeJsonColumnValue(data.config, {});
 
     const app = await this.models.MiniApp.create({
-      id: data.id || Utils.newID(20),
+      id: data.id || newId('mini_app'),
       name: data.name,
       description: data.description || '',
       icon: data.icon || '',

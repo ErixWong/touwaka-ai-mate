@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 
 class WordService {
   constructor(db) {
@@ -89,7 +90,7 @@ class WordService {
         es: '西班牙语词本',
       };
       
-      const notebookId = Utils.newID(20);
+      const notebookId = newId('els_notebook');
       await this.Notebook.create({
         id: notebookId,
         user_id: userId,
@@ -138,7 +139,7 @@ class WordService {
       };
     }
     
-    const id = Utils.newID(20);
+    const id = newId('els_word');
     
     await this.Word.create({
       id,

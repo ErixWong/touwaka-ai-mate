@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 import { Op, Transaction } from 'sequelize';
 import modelRegistry from '../../../../lib/model-registry.js';
 import DocumentIntakeService from '../../../../lib/document-intake.service.js';
@@ -149,7 +150,7 @@ class ContractV2Service {
     });
 
     const node = await this.models.OrgNode.create({
-      id: Utils.newID(20),
+      id: newId('contract_org_node'),
       parent_id: data.parent_id || null,
       node_type: nodeType,
       name: data.name,
@@ -282,7 +283,7 @@ class ContractV2Service {
     if (!node) throw new Error('组织节点不存在');
 
     const contract = await this.models.MainRecord.create({
-      id: Utils.newID(20),
+      id: newId('contract_record'),
       org_node_id: data.org_node_id,
       contract_name: data.contract_name,
       contract_type: data.contract_type || null,
@@ -441,7 +442,7 @@ class ContractV2Service {
       }
 
       collection = await DocumentCollection.create({
-        id: Utils.newID(),
+        id: newId('document_collection'),
         name: collectionName,
         description: `合同管理-${typeConfig.name}文档（私有）`,
         owner_id: userId,
@@ -589,8 +590,8 @@ class ContractV2Service {
       if (existing) throw new Error(`版本号 ${versionNumber} 已存在`);
 
       // 生成独立 row_id，不依赖 mini_app_rows
-      const rowId = Utils.newID(20);
-      const contentId = Utils.newID(20);
+      const rowId = newId('contract_row');
+      const contentId = newId('contract_content');
       const isFirst = existingCount === 0;
 
       await this.db.sequelize.query(
@@ -603,13 +604,13 @@ class ContractV2Service {
            binding_status = 'active',
            updated_at = NOW()`,
         {
-          replacements: [Utils.newID(), APP_ID, rowId, documentId, revisionId],
+          replacements: [newId('doc_binding'), APP_ID, rowId, documentId, revisionId],
           transaction: t,
         }
       );
 
       const version = await this.models.Version.create({
-        id: Utils.newID(20),
+        id: newId('contract_version'),
         contract_id: contractId,
         row_id: rowId,
         file_id: fileId,
@@ -1291,7 +1292,7 @@ ${fullText.substring(0, 8000)}`;
     // 按已拍板语义：围绕两个 revision_id 创建比对任务
     // 不再要求 document_id 必须相等
     const DocCompareRun = this.db.getModel('doc_compare_run');
-    const runId = Utils.newID();
+    const runId = newId('doc_compare_run');
 
     // 优先使用 versionA 关联的 document_id 作为主文档
     // 如果 versionA 没有 document_id，则使用 versionB 的

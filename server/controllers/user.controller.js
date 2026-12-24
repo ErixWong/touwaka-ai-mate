@@ -7,6 +7,7 @@
 import bcrypt from 'bcryptjs';
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { Op } from 'sequelize';
 import { EMAIL_REGEX, isValidUsername, usernameErrorHint } from '../services/user-validation.service.js';
 
@@ -172,7 +173,7 @@ class UserController {
       }
 
       // 生成用户 ID（使用 Utils.newID 遵循项目规范）
-      const userId = Utils.newID();
+      const userId = newId('user');
 
       // 哈希密码
       const passwordHash = await bcrypt.hash(password, 10);

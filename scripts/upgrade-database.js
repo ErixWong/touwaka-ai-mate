@@ -21,6 +21,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import Utils from '../lib/utils.js';
 import { SYSTEM_USER_USERNAME } from '../lib/system-account.js';
+import { newId } from '../lib/id.js';
 import {
   hasCanonicalNotesScopeRefs,
   migrateNotesScopeRefs,
@@ -223,6 +224,78 @@ const AGENT_ROUNDS_SHAPE_COLUMNS = Object.freeze([
  *    - check: 检查函数，返回 true 表示已存在，跳过迁移
  *    - migrate: 迁移函数，执行实际的数据库变更
  */
+/** 外键是否仍存在（供 #1326 加宽步骤幂等地 DROP / 重建 FK）。 */
+async function fkConstraintExists(connection, name) {
+  const [rows] = await connection.execute(
+    `SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+      WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME = ? AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+      LIMIT 1`,
+    [DB_CONFIG.database, name]
+  );
+  return rows.length > 0;
+}
+
+/** 安全删除外键：不存在则跳过（幂等），其余错误照抛。 */
+async function dropForeignKeyIdempotent(connection, fk) {
+  if (!(await fkConstraintExists(connection, fk.name))) return;
+  await connection.execute(
+    `ALTER TABLE \`${fk.t}\` DROP FOREIGN KEY \`${fk.name}\``
+  );
+  console.log(`  ⤵ Dropped FK ${fk.name} (${fk.t}.${fk.c}) for #1326 widen`);
+}
+
+/** 按原引用规则重建外键：已存在则跳过（幂等），两端此时同为 VARCHAR(32)。 */
+async function addForeignKeyIdempotent(connection, fk) {
+  if (await fkConstraintExists(connection, fk.name)) return;
+  await connection.execute(
+    `ALTER TABLE \`${fk.t}\` ADD CONSTRAINT \`${fk.name}\` FOREIGN KEY (\`${fk.c}\`) ` +
+    `REFERENCES \`${fk.rt}\` (\`${fk.rc}\`) ON DELETE ${fk.dr} ON UPDATE ${fk.ur}`
+  );
+  console.log(`  ✓ Re-added FK ${fk.name} (${fk.t}.${fk.c} -> ${fk.rt}.${fk.rc} ON DELETE ${fk.dr})`);
+}
+
+/**
+ * issue #1326：需要加宽到 VARCHAR(32) 的 id 类列清单（32 列，与 init 基线
+ * 与 upgrade 建表原文一一对应）。父表在前、子表在后，供下方幂等迁移步骤驱动。
+ * 不写进这里的 id 列保持原宽；业务值列（税号 seller_tax_id/buyer_tax_id、
+ * attachments.source_id / attachment_token.source_id）故意不在本清单。
+ */
+const WIDEN_ID_COLUMNS = [
+  // 父表主键（被外键引用的一端，先改）
+  { table: 'knowledge_bases', column: 'id' },
+  { table: 'departments', column: 'id' },
+  { table: 'departments', column: 'parent_id' },
+  { table: 'positions', column: 'id' },
+  { table: 'positions', column: 'department_id' },
+  { table: 'attachments', column: 'id' },
+  { table: 'kb_articles', column: 'id' },
+  { table: 'kb_articles', column: 'kb_id' },
+  { table: 'kb_sections', column: 'id' },
+  { table: 'kb_sections', column: 'article_id' },
+  { table: 'kb_sections', column: 'parent_id' },
+  { table: 'kb_paragraphs', column: 'id' },
+  { table: 'kb_paragraphs', column: 'section_id' },
+  { table: 'kb_tags', column: 'id' },
+  { table: 'kb_tags', column: 'kb_id' },
+  { table: 'kb_article_tags', column: 'article_id' },
+  { table: 'kb_article_tags', column: 'tag_id' },
+  { table: 'users', column: 'department_id' },
+  { table: 'users', column: 'position_id' },
+  { table: 'document_collections', column: 'department_id' },
+  { table: 'mini_app_files', column: 'attachment_id' },
+  { table: 'doc_ocr_images', column: 'attachment_id' },
+  { table: 'doc_ocr_results', column: 'main_markdown_attachment_id' },
+  { table: 'doc_ocr_results', column: 'raw_result_attachment_id' },
+  { table: 'doc_ocr_results', column: 'deliverables_manifest_attachment_id' },
+  { table: 'doc_ocr_results', column: 'middle_json_attachment_id' },
+  { table: 'doc_ocr_results', column: 'content_list_attachment_id' },
+  { table: 'doc_ocr_results', column: 'content_list_v2_attachment_id' },
+  { table: 'doc_ocr_results', column: 'model_json_attachment_id' },
+  { table: 'doc_ocr_results', column: 'image_manifest_attachment_id' },
+  { table: 'app_invoice_mgr_records', column: 'attachment_id' },
+  { table: 'app_tick_run', column: 'id' },
+];
+
 const MIGRATIONS = [
   // ==================== 退役 remote-llm 技能 ====================
   {
@@ -715,7 +788,7 @@ const MIGRATIONS = [
     migrate: async (conn) => {
       await conn.execute(`
         CREATE TABLE IF NOT EXISTS attachments (
-          id VARCHAR(20) PRIMARY KEY COMMENT '附件唯一ID（Utils.newID生成）',
+          id VARCHAR(32) PRIMARY KEY COMMENT '附件唯一ID（Utils.newID生成）',
           source_tag VARCHAR(50) NOT NULL COMMENT '业务标识：kb_article_image, user_avatar, task_export 等',
           source_id VARCHAR(20) NOT NULL COMMENT '关联资源ID',
           file_name VARCHAR(255) DEFAULT NULL COMMENT '原始文件名',
@@ -879,7 +952,7 @@ const MIGRATIONS = [
           id VARCHAR(32) PRIMARY KEY,
           record_id VARCHAR(32) NOT NULL COMMENT '关联记录ID',
           app_id VARCHAR(32) NOT NULL COMMENT '小程序ID（冗余）',
-          attachment_id VARCHAR(20) NOT NULL COMMENT '附件ID（关联attachments表）',
+          attachment_id VARCHAR(32) NOT NULL COMMENT '附件ID（关联attachments表）',
           field_name VARCHAR(64) COMMENT '对应的字段名',
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_app (app_id),
@@ -1678,7 +1751,7 @@ const MIGRATIONS = [
           description TEXT NULL COMMENT '集合描述',
           owner_id VARCHAR(32) NOT NULL COMMENT '所有者ID',
           created_by VARCHAR(32) NOT NULL COMMENT '创建者ID',
-          department_id VARCHAR(20) NOT NULL COMMENT '所属部门ID',
+          department_id VARCHAR(32) NOT NULL COMMENT '所属部门ID',
           visibility ENUM('private','department','public') NOT NULL DEFAULT 'private' COMMENT '可见范围',
           department_scope ENUM('self','self_and_descendants') NULL DEFAULT 'self' COMMENT '部门范围',
           embedding_model_id VARCHAR(32) NOT NULL COMMENT '默认向量模型ID',
@@ -1782,14 +1855,14 @@ const MIGRATIONS = [
           task_id VARCHAR(128) NULL COMMENT '上游任务ID',
           status ENUM('pending','processing','completed','failed') NOT NULL DEFAULT 'pending' COMMENT 'OCR阶段归一化状态',
           progress INT NOT NULL DEFAULT 0 COMMENT 'OCR进度百分比',
-          main_markdown_attachment_id VARCHAR(20) NULL COMMENT '平台主markdown附件ID',
-          raw_result_attachment_id VARCHAR(20) NULL COMMENT 'OCR原始结果附件ID',
-          deliverables_manifest_attachment_id VARCHAR(20) NULL COMMENT '交付物清单附件ID',
-          middle_json_attachment_id VARCHAR(20) NULL COMMENT 'middle_json附件ID',
-          content_list_attachment_id VARCHAR(20) NULL COMMENT 'content_list附件ID',
-          content_list_v2_attachment_id VARCHAR(20) NULL COMMENT 'content_list_v2附件ID',
-          model_json_attachment_id VARCHAR(20) NULL COMMENT 'model_json附件ID',
-          image_manifest_attachment_id VARCHAR(20) NULL COMMENT '图片清单附件ID',
+          main_markdown_attachment_id VARCHAR(32) NULL COMMENT '平台主markdown附件ID',
+          raw_result_attachment_id VARCHAR(32) NULL COMMENT 'OCR原始结果附件ID',
+          deliverables_manifest_attachment_id VARCHAR(32) NULL COMMENT '交付物清单附件ID',
+          middle_json_attachment_id VARCHAR(32) NULL COMMENT 'middle_json附件ID',
+          content_list_attachment_id VARCHAR(32) NULL COMMENT 'content_list附件ID',
+          content_list_v2_attachment_id VARCHAR(32) NULL COMMENT 'content_list_v2附件ID',
+          model_json_attachment_id VARCHAR(32) NULL COMMENT 'model_json附件ID',
+          image_manifest_attachment_id VARCHAR(32) NULL COMMENT '图片清单附件ID',
           image_count INT NOT NULL DEFAULT 0 COMMENT '图片数量',
           line_count INT NOT NULL DEFAULT 0 COMMENT '主markdown行数',
           error_code VARCHAR(64) NULL COMMENT '错误码',
@@ -1828,7 +1901,7 @@ const MIGRATIONS = [
         CREATE TABLE doc_ocr_images (
           id VARCHAR(32) NOT NULL COMMENT 'OCR图片关系ID',
           ocr_result_id VARCHAR(32) NOT NULL COMMENT 'OCR结果ID',
-          attachment_id VARCHAR(20) NOT NULL COMMENT '图片附件ID',
+          attachment_id VARCHAR(32) NOT NULL COMMENT '图片附件ID',
           filename VARCHAR(255) NULL COMMENT '原始文件名',
           media_type VARCHAR(100) NOT NULL COMMENT 'MIME类型',
           sort_order INT NOT NULL DEFAULT 0 COMMENT '排序',
@@ -2394,7 +2467,7 @@ const MIGRATIONS = [
     migrate: async (conn) => {
       await conn.execute(`
         ALTER TABLE app_invoice_mgr_records
-        ADD COLUMN attachment_id VARCHAR(20) NULL COMMENT '附件ID' AFTER data,
+        ADD COLUMN attachment_id VARCHAR(32) NULL COMMENT '附件ID' AFTER data,
         ADD INDEX idx_attachment_id (attachment_id)
       `);
       console.log('  ✓ Added attachment_id to app_invoice_mgr_records');
@@ -3137,14 +3210,14 @@ const MIGRATIONS = [
             task_id VARCHAR(128) NULL COMMENT '上游任务ID',
             status ENUM('pending','processing','completed','failed') NOT NULL DEFAULT 'pending' COMMENT 'OCR阶段归一化状态',
             progress INT NOT NULL DEFAULT 0 COMMENT 'OCR进度百分比',
-            main_markdown_attachment_id VARCHAR(20) NULL COMMENT '平台主markdown附件ID',
-            raw_result_attachment_id VARCHAR(20) NULL COMMENT 'OCR原始结果附件ID',
-            deliverables_manifest_attachment_id VARCHAR(20) NULL COMMENT '交付物清单附件ID',
-            middle_json_attachment_id VARCHAR(20) NULL COMMENT 'middle_json附件ID',
-            content_list_attachment_id VARCHAR(20) NULL COMMENT 'content_list附件ID',
-            content_list_v2_attachment_id VARCHAR(20) NULL COMMENT 'content_list_v2附件ID',
-            model_json_attachment_id VARCHAR(20) NULL COMMENT 'model_json附件ID',
-            image_manifest_attachment_id VARCHAR(20) NULL COMMENT '图片清单附件ID',
+            main_markdown_attachment_id VARCHAR(32) NULL COMMENT '平台主markdown附件ID',
+            raw_result_attachment_id VARCHAR(32) NULL COMMENT 'OCR原始结果附件ID',
+            deliverables_manifest_attachment_id VARCHAR(32) NULL COMMENT '交付物清单附件ID',
+            middle_json_attachment_id VARCHAR(32) NULL COMMENT 'middle_json附件ID',
+            content_list_attachment_id VARCHAR(32) NULL COMMENT 'content_list附件ID',
+            content_list_v2_attachment_id VARCHAR(32) NULL COMMENT 'content_list_v2附件ID',
+            model_json_attachment_id VARCHAR(32) NULL COMMENT 'model_json附件ID',
+            image_manifest_attachment_id VARCHAR(32) NULL COMMENT '图片清单附件ID',
             image_count INT NOT NULL DEFAULT 0 COMMENT '图片数量',
             line_count INT NOT NULL DEFAULT 0 COMMENT '主markdown行数',
             error_code VARCHAR(64) NULL COMMENT '错误码',
@@ -3175,7 +3248,7 @@ const MIGRATIONS = [
           CREATE TABLE doc_ocr_images (
             id VARCHAR(32) NOT NULL COMMENT 'OCR图片关系ID',
             ocr_result_id VARCHAR(32) NOT NULL COMMENT 'OCR结果ID',
-            attachment_id VARCHAR(20) NOT NULL COMMENT '图片附件ID',
+            attachment_id VARCHAR(32) NOT NULL COMMENT '图片附件ID',
             filename VARCHAR(255) NULL COMMENT '原始文件名',
             media_type VARCHAR(100) NOT NULL COMMENT 'MIME类型',
             sort_order INT NOT NULL DEFAULT 0 COMMENT '排序',
@@ -3229,7 +3302,7 @@ const MIGRATIONS = [
     migrate: async (conn) => {
       await conn.execute(`
         CREATE TABLE app_tick_run (
-          id CHAR(20) NOT NULL COMMENT '运行记录ID，使用 Utils.newID()',
+          id VARCHAR(32) NOT NULL COMMENT '运行记录ID，使用 Utils.newID()',
           app_id VARCHAR(100) NOT NULL COMMENT 'app标识，如 doc-ocr-pipeline',
           started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '本轮tick开始时间',
           finished_at DATETIME NULL DEFAULT NULL COMMENT '本轮tick结束时间，NULL表示仍未闭合',
@@ -3994,7 +4067,8 @@ const MIGRATIONS = [
          VALUES (?, ?, NULL, ?, ?, 'inactive')
          ON DUPLICATE KEY UPDATE username = VALUES(username)`,
         [
-          Utils.newID(20),
+          // issue #1326 切片 3c：有序 ID，前缀 usr（与 init-database.js 的系统用户种子同形状）
+          newId('user'),
           SYSTEM_USER_USERNAME,
           passwordHash,
           '系统机器人',
@@ -4299,6 +4373,115 @@ const MIGRATIONS = [
     }
   },
 
+  {
+    // issue #1326：把本仓 <32 的 id 类列加宽到 VARCHAR(32)，装下 lib/id.js 的
+    // `<前缀>_<20 字符主体>`（24–25 字符）。元数据级变更，无截断（现存 id 最长 20/23）。
+    name: 'widen id columns to varchar(32) (#1326)',
+    check: async (conn) => {
+      // 清单内列全部已达 32（或该库根本没有这张表）则跳过；逐列幂等。
+      const placeholders = WIDEN_ID_COLUMNS.map(() => '(?, ?)').join(', ');
+      const [rows] = await conn.execute(
+        `SELECT TABLE_NAME, COLUMN_NAME
+           FROM INFORMATION_SCHEMA.COLUMNS
+          WHERE TABLE_SCHEMA = ?
+            AND CHARACTER_MAXIMUM_LENGTH < 32
+            AND (TABLE_NAME, COLUMN_NAME) IN (${placeholders})`,
+        [DB_CONFIG.database, ...WIDEN_ID_COLUMNS.flatMap((c) => [c.table, c.column])]
+      );
+      return rows.length === 0;
+    },
+    migrate: async (conn) => {
+      // FK 锁死：MariaDB 对“参与外键的列”（父端或子端）做类型/长度 MODIFY 会抛
+      // ER_FK_COLUMN_CANNOT_CHANGE[_CHILD]，且该硬校验**不受 foreign_key_checks=0 影响**
+      // （dev 库 MariaDB 11.7.2 实测：@@FOREIGN_KEY_CHECKS=0 时仍拒改）。
+      // 故整步：FOREIGN_KEY_CHECKS=0 → 采集并 DROP 任一端落在本清单列上的全部 FK
+      // → 逐列加宽两端到 VARCHAR(32) → 按原引用规则 ADD CONSTRAINT 重建 FK。
+      // 全程 try/finally，异常也恢复 FOREIGN_KEY_CHECKS=1。本库 19 条受影响 FK 的两端
+      // 均在本清单内（无外部宽度不同的对端列），重建后两端同为 varchar(32)，引用一致。
+      // 注意：--step 只按名字过滤迁移、**不绕过 check**，所以若本步骤半途失败（列已加宽、
+      // FK 未全部重建）重跑会直接 Skipped；下面的收尾断言会主动抛错并打印可复制的补外键 SQL。
+      await conn.execute('SET FOREIGN_KEY_CHECKS = 0');
+      try {
+        // 1) 采集“任一端在本清单列”的外键定义（含引用规则，供原样重建）。
+        const wid = WIDEN_ID_COLUMNS.flatMap((x) => [x.table, x.column]);
+        const pairs = WIDEN_ID_COLUMNS.map(() => '(?, ?)').join(', ');
+        const [fkRows] = await conn.execute(
+          `SELECT k.CONSTRAINT_NAME AS name, k.TABLE_NAME AS t, k.COLUMN_NAME AS c,
+                  k.REFERENCED_TABLE_NAME AS rt, k.REFERENCED_COLUMN_NAME AS rc,
+                  r.DELETE_RULE AS dr, r.UPDATE_RULE AS ur
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k
+             JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r
+               ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+            WHERE k.CONSTRAINT_SCHEMA = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
+              AND ((k.TABLE_NAME, k.COLUMN_NAME) IN (${pairs})
+                OR (k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME) IN (${pairs}))
+            ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+          [DB_CONFIG.database, ...wid, ...wid]
+        );
+        // 本清单内均为单列外键；出现多列外键就显式报错，不自作主张拆列。
+        const fkByName = new Map();
+        for (const f of fkRows) {
+          if (fkByName.has(f.name)) {
+            throw new Error(`#1326 加宽遇到多列外键 ${f.name}，本步骤只处理单列外键，请人工处理`);
+          }
+          fkByName.set(f.name, f);
+        }
+        const fkList = [...fkByName.values()];
+        // 2) 删除这些外键（幂等）。
+        for (const f of fkList) {
+          await dropForeignKeyIdempotent(conn, f);
+        }
+        // 3) 逐列加宽到 VARCHAR(32)。
+        for (const { table, column } of WIDEN_ID_COLUMNS) {
+          const [rows] = await conn.execute(
+            `SELECT CHARACTER_MAXIMUM_LENGTH AS len, IS_NULLABLE, COLUMN_COMMENT,
+                    CHARACTER_SET_NAME, COLLATION_NAME
+               FROM INFORMATION_SCHEMA.COLUMNS
+              WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+            [DB_CONFIG.database, table, column]
+          );
+          if (rows.length === 0) continue; // 该库没有这张表/列（例如可选表未建）
+          const def = rows[0];
+          if (def.len !== null && Number(def.len) >= 32) continue; // 已加宽，逐列幂等
+          // 逐字保留原列的 NULL 性 / 字符集 / COMMENT，只把宽度钉到 32；
+          // app_tick_run.id 原本是 CHAR(20)，也一并升成 VARCHAR(32)。
+          let ddl = `ALTER TABLE \`${table}\` MODIFY COLUMN \`${column}\` VARCHAR(32)`;
+          if (def.CHARACTER_SET_NAME) ddl += ` CHARACTER SET ${def.CHARACTER_SET_NAME}`;
+          if (def.COLLATION_NAME) ddl += ` COLLATE ${def.COLLATION_NAME}`;
+          ddl += def.IS_NULLABLE === 'YES' ? ' NULL' : ' NOT NULL';
+          if (def.COLUMN_COMMENT) ddl += ` COMMENT '${String(def.COLUMN_COMMENT).replace(/'/g, "''")}'`;
+          await conn.execute(ddl);
+          console.log(`  ✓ Widened ${table}.${column} to VARCHAR(32)`);
+        }
+        // 4) 按原引用规则重建外键（幂等）。
+        for (const f of fkList) {
+          await addForeignKeyIdempotent(conn, f);
+        }
+        // 5) 收尾断言：逐条确认外键真的回来了。半途失败（例如某台库上子端列不在清单、
+        //    宽度仍 20，重建 ADD CONSTRAINT 抛错）时列已加宽、check 只看「清单列是否全 32」
+        //    ⇒ 重跑直接 Skipped，被 DROP 的外键永远不会再被补回。故这里主动抛出，不静默丢 FK。
+        const missingFks = [];
+        for (const f of fkList) {
+          if (!(await fkConstraintExists(conn, f.name))) missingFks.push(f);
+        }
+        if (missingFks.length > 0) {
+          const names = missingFks.map((f) => f.name).join(', ');
+          console.error(`  ✗ #1326 加宽重建后仍缺失外键 ${missingFks.length} 条：${names}`);
+          console.error('    --step 只按名字过滤、不绕过 check，重跑不会自动补；请用下列可复制 SQL 人工补回：');
+          for (const f of missingFks) {
+            console.error(
+              `    ALTER TABLE \`${f.t}\` ADD CONSTRAINT \`${f.name}\` FOREIGN KEY (\`${f.c}\`) ` +
+              `REFERENCES \`${f.rt}\` (\`${f.rc}\`) ON DELETE ${f.dr} ON UPDATE ${f.ur};`
+            );
+          }
+          throw new Error(`#1326 加宽步骤重建外键后仍缺失 ${missingFks.length} 条外键：${names}`);
+        }
+      } finally {
+        await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
+      }
+    }
+  },
+
 ];
 
 /**
@@ -4504,6 +4687,7 @@ export {
   upgrade,
   needsUpgrade,
   MIGRATIONS,
+  WIDEN_ID_COLUMNS,
   parseUpgradeOptions,
   runMigrationSteps,
 };

@@ -1,3 +1,5 @@
+import { newId } from '../../../lib/id.js';
+
 export default {
   async check(sequelize) {
     const rows = await sequelize.query(`
@@ -20,7 +22,7 @@ export default {
     await sequelize.query(`
       INSERT INTO app_clock_registry (id, app_id, tick_script, is_active)
       VALUES (?, 'contract-mgr', NULL, 1)
-    `, { replacements: [require('../../lib/utils.js').default.newID(20)] });
+    `, { replacements: [newId('app_clock_registry')] });
     
     console.log('  ✓ Registered contract-mgr to app_clock_registry');
   },

@@ -5,7 +5,7 @@ export default class position extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true
     },
@@ -15,7 +15,7 @@ export default class position extends Model {
       comment: "职位名称"
     },
     department_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "所属部门",
       references: {

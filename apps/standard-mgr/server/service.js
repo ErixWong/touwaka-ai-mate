@@ -19,6 +19,7 @@
 
 import logger from '../../../lib/logger.js';
 import Utils from '../../../lib/utils.js';
+import { newId } from '../../../lib/id.js';
 import jwt from 'jsonwebtoken';
 import DocAccessService from '../../../lib/doc-access-service.js';
 import AttachmentService from '../../../server/services/attachment.service.js';
@@ -604,7 +605,7 @@ class StandardMgrService {
         }
 
         refAnchor = await RefAnchor.create({
-          id: Utils.newID(),
+          id: newId('standard_ref_anchor'),
           standard_id,
           source_revision_id,
           source_outline_id,
@@ -645,7 +646,7 @@ class StandardMgrService {
           anchoredSection = existingSection;
         } else {
           anchoredSection = await AnchoredSection.create({
-            id: Utils.newID(),
+            id: newId('anchored_section'),
             standard_id,
             revision_id: source_revision_id,
             outline_id: source_outline_id,
@@ -2532,7 +2533,7 @@ class StandardMgrService {
       // ── 5. 驱动 AgentLoop（带超时） ──
       // 内部发起的会话没有 HTTP 请求体，run 身份得自己带：erix 拿它当 transcript 的
       // request_id，缺了会让每轮对话落库失败（:runId 无值）。
-      const cleaningRequestId = `stdclean_${Utils.newID(20)}`;
+      const cleaningRequestId = newId('std_cleaning_run');
       const result = await new Promise((resolve) => {
         let settled = false;
         const timeoutId = setTimeout(() => {
@@ -2661,7 +2662,7 @@ class StandardMgrService {
       order: [['updated_at', 'DESC']],
       raw: true,
     });
-    const expertId = Utils.newID();
+    const expertId = newId('expert');
     await Expert.create({
       id: expertId,
       name: expertName,
@@ -2918,7 +2919,7 @@ class StandardMgrService {
         }, { transaction: tx });
       } else {
         await AnchoredSection.create({
-          id: Utils.newID(),
+          id: newId('anchored_section'),
           standard_id: standardId,
           revision_id: outline.revision_id,
           outline_id: outlineId,
@@ -3054,7 +3055,7 @@ class StandardMgrService {
     }
 
     // ---- 5. 纳管 ----
-    const id = Utils.newID(32);
+    const id = newId('standard');
     const standard = await AppStandard.create({
       id,
       document_id,
@@ -3265,7 +3266,7 @@ class StandardMgrService {
       throw err;
     }
 
-    const id = Utils.newID(32);
+    const id = newId('app_enterprise');
     const record = await Enterprise.create({
       id,
       name,

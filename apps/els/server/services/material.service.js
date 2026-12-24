@@ -1,5 +1,6 @@
 import logger from '../../../../lib/logger.js';
 import Utils from '../../../../lib/utils.js';
+import { newId } from '../../../../lib/id.js';
 
 class MaterialService {
   constructor(db) {
@@ -172,7 +173,7 @@ class MaterialService {
       throw error;
     }
     
-    const id = Utils.newID(20);
+    const id = newId('els_material');
     
     await this.Material.create({
       id,

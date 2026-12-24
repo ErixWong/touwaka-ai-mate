@@ -8,6 +8,7 @@
  */
 
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 import { normalizeBaseUrl } from '../../lib/llm-url-utils.js';
 
@@ -111,9 +112,9 @@ class ProviderController {
         return;
       }
 
-      const newId = Utils.newID(20);
+      const providerId = newId('provider');
       await this.Provider.create({
-        id: newId,
+        id: providerId,
         name,
         base_url,
         api_key: api_key || null,
@@ -124,7 +125,7 @@ class ProviderController {
 
       // 获取刚插入的记录
       const newProvider = await this.Provider.findOne({
-        where: { id: newId },
+        where: { id: providerId },
         attributes: ['id', 'name', 'base_url', 'api_key', 'timeout', 'user_agent', 'is_active', 'created_at', 'updated_at'],
         raw: true,
       });

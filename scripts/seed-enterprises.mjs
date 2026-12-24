@@ -12,6 +12,7 @@ dotenv.config();
 
 import mysql from 'mysql2/promise';
 import Utils from '../lib/utils.js';
+import { newId } from '../lib/id.js';
 
 const DB_CONFIG = {
   host: process.env.DB_HOST || 'localhost',
@@ -49,7 +50,7 @@ async function seed() {
         );
         console.log(`  ✓ Updated prefixes for ${ent.name}`);
       } else {
-        const id = Utils.newID(32);
+        const id = newId('app_enterprise');
         await conn.execute(
           `INSERT INTO app_enterprise
              (id, name, name_en, description, is_active, code_prefixes, created_at, updated_at)

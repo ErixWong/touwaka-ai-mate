@@ -62,6 +62,7 @@ import StandardMgrService from '../apps/standard-mgr/server/service.js';
 import { createAppWildcardRouter } from './middlewares/app-wildcard-router.js';
 import logger from '../lib/logger.js';
 import Utils from '../lib/utils.js';
+import { newId } from '../lib/id.js';
 import Router from '@koa/router';
 
 // 中间件
@@ -738,6 +739,15 @@ class ApiServer {
     // Utility 路由
     const utilityRouter = new Router();
     utilityRouter.get('/api/newid', authMiddleware.authenticate(), (ctx) => {
+      // 给了 kind ⇒ 走有序生成器（未登记 kind ⇒ 新前缀未登记 ⇒ 4xx）；没给 ⇒ 保持旧 length 语义
+      if (ctx.query.kind) {
+        try {
+          ctx.success({ id: newId(ctx.query.kind) });
+        } catch (err) {
+          ctx.throw(400, err.message);
+        }
+        return;
+      }
       const length = parseInt(ctx.query.length) || 20;
       ctx.success({ id: Utils.newID(length) });
     });

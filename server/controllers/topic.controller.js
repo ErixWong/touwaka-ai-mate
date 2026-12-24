@@ -5,6 +5,7 @@
  */
 
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 import {
   buildQueryOptions,
@@ -170,7 +171,7 @@ class TopicController {
         return;
       }
 
-      const topicId = Utils.newID(20);
+      const topicId = newId('topic');
 
       await this.Topic.create({
         id: topicId,

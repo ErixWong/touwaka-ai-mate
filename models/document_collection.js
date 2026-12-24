@@ -31,7 +31,7 @@ export default class document_collection extends Model {
       comment: "创建者ID"
     },
     department_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "所属部门ID"
     },

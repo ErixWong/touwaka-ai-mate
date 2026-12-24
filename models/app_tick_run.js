@@ -5,7 +5,7 @@ export default class app_tick_run extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     id: {
-      type: DataTypes.CHAR(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true,
       comment: "运行记录ID，使用 Utils.newID()"
