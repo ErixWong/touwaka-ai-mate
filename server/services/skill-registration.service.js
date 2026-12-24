@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import { getSkillPath, getSkillsPath } from '../../lib/paths.js';
 import { SkillDescriptorRunner, validateSkillDefinition } from '../../lib/skill-descriptor-runner.js';
 import { isRetiredSkill } from '../../lib/retired-skills.js';
@@ -208,7 +209,7 @@ export class SkillRegistrationService {
       raw: true,
     });
 
-    const skillId = existing?.id || Utils.newID(20);
+    const skillId = existing?.id || newId('skill');
     const mark = existing?.mark || normalizeMark(skill.id, path.basename(skillPath));
     const skillMdPath = path.join(skillPath, 'SKILL.md');
     const skillMd = fs.existsSync(skillMdPath) ? fs.readFileSync(skillMdPath, 'utf8') : null;
@@ -241,7 +242,7 @@ export class SkillRegistrationService {
 
       for (const tool of descriptor.tools) {
         await this.SkillTool.create({
-          id: Utils.newID(20),
+          id: newId('skill_tool'),
           skill_id: skillId,
           name: tool.name,
           description: tool.description,

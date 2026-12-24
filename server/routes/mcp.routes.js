@@ -30,6 +30,7 @@
 import Router from '@koa/router';
 import logger from '../../lib/logger.js';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 
 /**
  * 创建 MCP 路由
@@ -252,7 +253,7 @@ export default function createMcpRoutes(db, authMiddleware, residentSkillManager
         });
         for (const tool of refreshedTools) {
           await MCPToolsCache.create({
-            id: Utils.newID(16),
+            id: newId('mcp_tools_cache'),
             mcp_server_id: id,
             tool_name: tool.name,
             description: tool.description || '',
@@ -335,7 +336,7 @@ export default function createMcpRoutes(db, authMiddleware, residentSkillManager
       }
 
       // 创建 MCP Server
-      const serverId = Utils.newID(16);
+      const serverId = newId('mcp_server');
       await MCPServer.create({
         id: serverId,
         name,
@@ -775,7 +776,7 @@ export default function createMcpRoutes(db, authMiddleware, residentSkillManager
         logger.info(`MCP user credential updated: user=${userId}, server=${serverId}`);
         ctx.success({ ...existing.toJSON(), credentials: credentialsObj });
       } else {
-        const credentialId = Utils.newID(16);
+        const credentialId = newId('mcp_user_credential');
         const created = await MCPUserCredential.create({
           id: credentialId,
           user_id: userId,
@@ -905,7 +906,7 @@ export default function createMcpRoutes(db, authMiddleware, residentSkillManager
         logger.info(`MCP default credential updated: server=${mcp_server_id}, by=${userId}`);
       } else {
         // 创建
-        const credentialId = Utils.newID(16);
+        const credentialId = newId('mcp_credential');
         await MCPCredential.create({
           id: credentialId,
           mcp_server_id,
@@ -1026,7 +1027,7 @@ export default function createMcpRoutes(db, authMiddleware, residentSkillManager
         logger.info(`MCP default credential updated: server=${serverId}, by=${userId}`);
         ctx.success({ ...existing.toJSON(), credentials: credentialsObj });
       } else {
-        const credentialId = Utils.newID(16);
+        const credentialId = newId('mcp_credential');
         const created = await MCPCredential.create({
           id: credentialId,
           mcp_server_id: serverId,

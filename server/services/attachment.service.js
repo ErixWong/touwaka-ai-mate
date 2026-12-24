@@ -2,6 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import Utils from '../../lib/utils.js';
+import { newId } from '../../lib/id.js';
 import logger from '../../lib/logger.js';
 
 const TOKEN_EXPIRES_IN = 3600;
@@ -78,7 +79,7 @@ class AttachmentService {
       throw new Error('mimeType and buffer are required');
     }
 
-    const id = Utils.newID(20);
+    const id = newId('attachment');
     const extName = fileName ? path.extname(fileName).slice(1) : mimeType.split('/')[1];
     const filePath = this.generateFilePath(id, extName);
     const fullPath = path.join(this.getAttachmentBasePath(), filePath);
