@@ -4508,6 +4508,29 @@ function parseUpgradeOptions(args = []) {
   return { dryRun, step };
 }
 
+/**
+ * issue #1332：把 upgrade 的结果收成一个“这次升级到底有没有失败”的结论。
+ *
+ * 为什么是个函数而不是“调用方自己看 results.failed”：三个调用方（CLI、server/index.js、
+ * init-database.js）以前各自处理（或不处理）failed，结果是步骤失败了外面照样打
+ * "Database upgraded successfully"。这里把判定和**失败清单文案**收为唯一一份。
+ *
+ * 纯函数，不连库、不打印、不改入参：`upgrade()` 的返回形状（applied/skipped/failed/pending）
+ * 一个字没改，本函数只是它的只读投影。
+ *
+ * @param {{failed?: Array<{name: string, error: string}>}} results runMigrationSteps/upgrade 的返回值
+ * @returns {{ok: boolean, failedCount: number, detail: string}} detail 为每行 `步骤名: 错误` 的多行文本
+ */
+function summarizeUpgradeOutcome(results) {
+  const failed = results?.failed ?? [];
+  const failedCount = failed.length;
+  return {
+    ok: failedCount === 0,
+    failedCount,
+    detail: failed.map(({ name, error }) => `${name}: ${error}`).join('\n'),
+  };
+}
+
 async function runMigrationSteps(
   connection,
   { dryRun = false, step, migrations = MIGRATIONS } = {},
@@ -4573,9 +4596,11 @@ async function runMigrationSteps(
     listedMigrations.forEach(name => console.log(`  - ${name}`));
   }
 
-  if (results.failed.length > 0) {
+  // 失败清单的文案只此一份（outcome.detail）；其他调用方拿同一字段自己拼前缀。
+  const outcome = summarizeUpgradeOutcome(results);
+  if (!outcome.ok) {
     console.log('\nFailed migrations:');
-    results.failed.forEach(({ name, error }) => console.log(`  - ${name}: ${error}`));
+    outcome.detail.split('\n').forEach(line => console.log(`  - ${line}`));
   }
 
   return results;
@@ -4680,10 +4705,23 @@ if (isMainModule) {
   const run = process.argv.includes('--dry-run-notes-scope-refs')
     ? previewNotesScopeRefMigration
     : upgrade;
-  run().catch(err => {
-    console.error(err);
-    process.exit(1);
-  });
+  run()
+    .then(result => {
+      // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
+      // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
+      // --dry-run 下 failed 恒为 0，行为不变。
+      if (!result || !Array.isArray(result.failed)) return;
+      const outcome = summarizeUpgradeOutcome(result);
+      if (!outcome.ok) {
+        console.error(`❌ 升级有 ${outcome.failedCount} 个步骤失败`);
+        outcome.detail.split('\n').forEach(line => console.error(`  - ${line}`));
+        process.exit(1);
+      }
+    })
+    .catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
 }
 
 export {
@@ -4693,4 +4731,5 @@ export {
   WIDEN_ID_COLUMNS,
   parseUpgradeOptions,
   runMigrationSteps,
+  summarizeUpgradeOutcome,
 };

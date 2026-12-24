@@ -331,11 +331,22 @@ class ApiServer {
       
       // 自动检查并执行数据库升级
       try {
-        const { upgrade, needsUpgrade } = await import('../scripts/upgrade-database.js');
+        const { upgrade, needsUpgrade, summarizeUpgradeOutcome } = await import('../scripts/upgrade-database.js');
         if (await needsUpgrade()) {
           logger.info('Database schema upgrade needed, running upgrade...');
-          await upgrade();
-          logger.info('Database upgraded successfully');
+          // issue #1332：upgrade() 正常返回不等于成功——步骤失败被收进 results.failed。
+          // 有失败就照失败报（不抛、不中断启动，保持“升级失败不阻止启动”的既有约定），
+          // 只有真的 0 失败才打 "successfully"。
+          const outcome = summarizeUpgradeOutcome(await upgrade());
+          if (!outcome.ok) {
+            logger.error(`Database upgrade had ${outcome.failedCount} failed step(s):`);
+            for (const line of outcome.detail.split('\n')) {
+              logger.error(`  - ${line}`);
+            }
+            logger.warn('Server will continue with failed migrations; run node scripts/upgrade-database.js after fixing');
+          } else {
+            logger.info('Database upgraded successfully');
+          }
         } else {
           logger.info('Database schema is up to date');
         }
