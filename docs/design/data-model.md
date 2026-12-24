@@ -151,9 +151,9 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 - **形状**：`<前缀>_<20 字符主体>`；主体 = 时间戳 9（31 进制毫秒，保序）+ 工位 1 + 同毫秒计数 10 = 9+1+10。总长 = 前缀 + `_` + 20，必须 ≤ 列宽 `varchar(32)`，装不下当场抛。
 - **工位**：主体第 10 个字符，来自环境变量 `TOUWAKA_ID_SLOT`（缺省 0）。本仓**没有 advisory lock 独占工位**，多实例部署必须逐实例给不同值；撞了后果是主键冲突，唯一性权威始终是数据库约束。
 - **id 不承担排序**：这里的「有序」只用于写入局部性与排查可读，排序另用时间列 / 显式 seq，不许让主键兼任排序键。
-- **业务 id ≠ 主键**（`docs/development/id-convention.md`）：`tasks.task_id` 是 12 位小写业务码，**不进登记表**；登记的是表主键。
+- **业务 id ≠ 主键**：`tasks.task_id` 是 12 位小写业务码（`server/controllers/task.controller.js:81` 的 `generateTaskId()`，且嵌在 `workspace_path` 里），**不进登记表**；登记的是表主键。同理 `note_record.record_version` 是 LWW 令牌也不是主键。（切片 3 会把这条规矩同步进 `docs/development/coding-standards.md`——本仓**没有** `docs/development/id-convention.md` 这个文件，别去找。）
 
-下表 72 条逐字取自工单 #1326 契约（「落在哪张表.哪一列」列已按主 agent 现验坐标，非盘点阶段二手坐标）。「切换」列记当前形态：`legacy` = 现仍由 `Utils.newID` 生成、切片 3 切 `newId()`；`待扩列` = 列宽尚未满足形状；`—` = 待按切换台账逐条落（见契约 §切换规则）。
+下表 72 条逐字取自工单 #1326 契约（「落在哪张表.哪一列」列已按主 agent 现验坐标，非盘点阶段二手坐标）。「切换」列记当前形态：`legacy` = 现仍由 `Utils.newID` 生成、切片 3 切 `newId()`；`—` = 待按切换台账逐条落（见契约 §切换规则）。列宽现状（真库 `information_schema` 实查）：<32 的 id 类列共 34 个，其中 32 个属本单加宽范围（清单在 `attachments` / `kb_*` / `departments` / `positions` / `app_tick_run` / `doc_ocr_*` / `mini_app_files` 等，切片 2 落），`app_invoice_mgr_rows.{seller,buyer}_tax_id` 是税号不动。
 
 | 前缀 | kind | 落在哪张表.哪一列 | 切换 |
 |------|------|------------------|------|
@@ -163,7 +163,7 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 | `sol` | `solution` | `solutions.id` | — |
 | `tsk` | `task` | `tasks.id` | — |
 | `top` | `topic` | `topics.id` | — |
-| `msg` | `chat_message` | `messages.id` | 待扩列 |
+| `msg` | `chat_message` | `messages.id`（列宽已 32） | legacy：现裸 `Utils.newID(20)` |
 | `req` | `chat_request` | `chat_requests.request_id`（64；被 `agent_*.request_id` / `llm_kit_run_checkpoint.run_id` 复制） | legacy：现 `req_`+newID，`req_` 待切 |
 | `arun` | `agent_run` | 兜底路径：`agent_run_`+20 | — |
 | `stcl` | `std_cleaning_run` | 兜底路径：standard-mgr 清洗 run | — |
@@ -232,10 +232,10 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 
 ### 不许登记（`newId()` 管不到，登记反而误导）
 
-- **AUTO_INCREMENT 主键**：`chat_tool_calls.id`（自增 + UNIQUE `tool_use_id`）、`users.user_id`、`experts.expert_id`、`sessions.session_id`、`skills.skill_id`（int）。
-- **`chat_tool_calls.tool_use_id`**：值来自 provider，不由本仓生成。
-- **`expert_skills`**：无 `id` 列，复合主键。
-- **`memory_*`**：死代码，不登记。
+- **AUTO_INCREMENT 主键**（真库 `information_schema` 实查，就这 6 列）：`attachment_token.id`、`invitations.id`、`invitation_usages.id`、`system_settings.id`、`task_token.id`、`task_token_access_log.id`。
+- **`chat_tool_calls.tool_use_id`**：表主键，值来自 provider，不由本仓生成（该表**没有** `id` 列）。
+- **`expert_skills`**：无 `id` 列，真库主键实查是 `expert_id + skill_id` 复合主键（`lib/db.js:952` 与 `server/controllers/skill.controller.js:779` 传进去的 `id` 被 Sequelize strict 静默丢弃 ⇒ 它们不是生成点）。
+- **记忆子系统**：本仓**没有 `memory_*` 表**（DDL 与真库都零命中）。`lib/memory-system.js` 的 `generateTopicId()`（`:1456`）在生产路径上有 3 个调用者（`:362` / `:704` / `:912`），它产的 id 经 `lib/db.js:615 createTopic()` 落进 **`topics.id`** ⇒ 复用 `topic` kind，不单独登记。
 
 ### 保留 `Utils.newID` 的内存前缀（非表主键，`lib/utils.js` 继续产）
 
