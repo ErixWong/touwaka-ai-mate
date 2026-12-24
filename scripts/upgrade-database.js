@@ -4709,7 +4709,8 @@ if (isMainModule) {
     .then(result => {
       // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
       // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
-      // --dry-run 下 failed 恒为 0，行为不变。
+      // --dry-run 不等于 failed 恒为 0：`check()` 自己抛错也会进 failed（已有用例钉住），
+      // 那种情况本来就是“升级没跑成”，退出非 0 是对的。
       if (!result || !Array.isArray(result.failed)) return;
       const outcome = summarizeUpgradeOutcome(result);
       if (!outcome.ok) {

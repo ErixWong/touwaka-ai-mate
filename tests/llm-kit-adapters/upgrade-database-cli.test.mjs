@@ -210,3 +210,33 @@ test("静态守卫：server/index.js 的升级调用处必须引用 failed（iss
       "is reported as 'Database upgraded successfully' again (issue #1332)",
   );
 });
+
+test("--dry-run 下 check() 抛错也进 failed，因而判定不 ok（issue #1332 评审项）", async () => {
+  const results = await runMigrationSteps(fakeConnection(), {
+    dryRun: true,
+    migrations: [
+      {
+        name: 'dry-run check explodes',
+        async check() {
+          throw new Error('boom in dry-run check');
+        },
+        async migrate() {
+          throw new Error('migrate must not run in dry-run');
+        },
+      },
+    ],
+  });
+
+  assert.deepEqual(results.applied, [], "dry-run 不得记 applied");
+  assert.deepEqual(results.pending, [], "check 抛错的步骤进不了 pending 清单");
+  assert.deepEqual(
+    results.failed.map(({ name, error }) => `${name}: ${error}`),
+    ["dry-run check explodes: boom in dry-run check"],
+    "dry-run 里 check 抛错必须留在 failed，否则 CLI 会以为无事发生",
+  );
+  assert.equal(
+    summarizeUpgradeOutcome(results).ok,
+    false,
+    "dry-run 有失败也必须判为不 ok（原注释「dry-run 下 failed 恒为 0」不成立，已改）",
+  );
+});
