@@ -4396,6 +4396,8 @@ const MIGRATIONS = [
       // → 逐列加宽两端到 VARCHAR(32) → 按原引用规则 ADD CONSTRAINT 重建 FK。
       // 全程 try/finally，异常也恢复 FOREIGN_KEY_CHECKS=1。本库 19 条受影响 FK 的两端
       // 均在本清单内（无外部宽度不同的对端列），重建后两端同为 varchar(32)，引用一致。
+      // 注意：--step 只按名字过滤迁移、**不绕过 check**，所以若本步骤半途失败（列已加宽、
+      // FK 未全部重建）重跑会直接 Skipped；下面的收尾断言会主动抛错并打印可复制的补外键 SQL。
       await conn.execute('SET FOREIGN_KEY_CHECKS = 0');
       try {
         // 1) 采集“任一端在本清单列”的外键定义（含引用规则，供原样重建）。
@@ -4452,6 +4454,25 @@ const MIGRATIONS = [
         // 4) 按原引用规则重建外键（幂等）。
         for (const f of fkList) {
           await addForeignKeyIdempotent(conn, f);
+        }
+        // 5) 收尾断言：逐条确认外键真的回来了。半途失败（例如某台库上子端列不在清单、
+        //    宽度仍 20，重建 ADD CONSTRAINT 抛错）时列已加宽、check 只看「清单列是否全 32」
+        //    ⇒ 重跑直接 Skipped，被 DROP 的外键永远不会再被补回。故这里主动抛出，不静默丢 FK。
+        const missingFks = [];
+        for (const f of fkList) {
+          if (!(await fkConstraintExists(conn, f.name))) missingFks.push(f);
+        }
+        if (missingFks.length > 0) {
+          const names = missingFks.map((f) => f.name).join(', ');
+          console.error(`  ✗ #1326 加宽重建后仍缺失外键 ${missingFks.length} 条：${names}`);
+          console.error('    --step 只按名字过滤、不绕过 check，重跑不会自动补；请用下列可复制 SQL 人工补回：');
+          for (const f of missingFks) {
+            console.error(
+              `    ALTER TABLE \`${f.t}\` ADD CONSTRAINT \`${f.name}\` FOREIGN KEY (\`${f.c}\`) ` +
+              `REFERENCES \`${f.rt}\` (\`${f.rc}\`) ON DELETE ${f.dr} ON UPDATE ${f.ur};`
+            );
+          }
+          throw new Error(`#1326 加宽步骤重建外键后仍缺失 ${missingFks.length} 条外键：${names}`);
         }
       } finally {
         await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
