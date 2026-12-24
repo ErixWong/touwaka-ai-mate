@@ -67,25 +67,30 @@ const KINDS_WITH_NO_ACTIVE_GENERATION_POINT = Object.freeze([
   'doc_tag',
 ]);
 
-// B) ⚠ **对任务「恰好豁免 6 条」的实测偏离，已在交付里点名**：`role` / `permission` 在登记表里，
-//    但它们在整仓**唯一的生成点**都在 `scripts/init-database.js`（seed 阶段插角色/权限），
-//    而本切片交付规则明令「不要改 `scripts/init-database.js`」。⇒ 本切片内这两个 kind 接不上线，
-//    只能临时豁免；待 init-database 解除禁改后应把这两条移出、让第 1/3 格重新要求它们被 `newId()` 接上。
-const KINDS_ONLY_SEEDED_IN_FORBIDDEN_FILE = Object.freeze(['role', 'permission']);
+// B) 曾由本豁免承接的 kind：`role` / `permission`——切片 3c 已接线。
+//    历史上它们整仓唯一的生成点在 `scripts/init-database.js` 的 seed 阶段，而切片 3b 禁改该文件，
+//    所以当时只能临时豁免；切片 3c 已把种子行切成 `newId('role')` / `newId('permission')`，
+//    故本清单已整体删除（连同 EXEMPT 里的展开）。⚠ 不要把本清单留成空数组了事：
+//    格 3 的 `falselyExempt` 子断言（已接线的 kind 不许挂豁免）仍然生效，
+//    往 EXEMPT 里塞一个已接线 kind 依旧会红。
 
 const EXEMPT = new Set([
   ...KINDS_WITH_NO_ACTIVE_GENERATION_POINT,
-  ...KINDS_ONLY_SEEDED_IN_FORBIDDEN_FILE,
 ]);
 
 // 切换前 `Utils.newID` 生产路径残留基线（任务给定）：
 const LEGACY_BASELINE_BEFORE_SWITCH = 149;
 // 切换后**实测**的真实残留数（先测后钉，不是 149 也不是 0）：
 //   切片 3b 执行体交回时是 49；主 agent 验收时又补切了一处真漏（`lib/memory-system.js:1456 generateTopicId()`
-//   写的是 `topics.id` 持久化主键，不是内存 id），降到 48。棘轮必须钉在**当前实测值**：
-//   钉在 49 会留 1 格余量，实测变异「把一处已切调用点退回 Utils.newID(20)」只红格 1/格 3，不红本格。
-//   复现口径见文件头的 grep（只数 `*.js`、丢注释行、丢 `scripts/upgrade-database.js`）。
-const LEGACY_MEASURED_AFTER_SWITCH = 48;
+//   写的是 `topics.id` 持久化主键，不是内存 id），降到 48。
+//   切片 3c 把 `scripts/init-database.js` 的 16 处种子行切成 `newId(kind)` 后，
+//   **先跑复现口径测出 32，再钉进本常量**（先测后钉的理由：常量就是棘轮上限，
+//   拍脑袋往低下一个未实测的数，会让一个与本切换无关的变异变红；往高留余量，
+//   又让「退回一处已切调用点」漏红）。
+//   复现口径（与下方计数逐字等价，只数 `*.js`、丢注释行、丢 `scripts/upgrade-database.js`）：
+//     grep -rn "Utils\.newID(\|Utils\.default\.newID(" server lib apps scripts --include=*.js \
+//       | grep -vE "^\S+:[0-9]+:\s*(\*|//)" | grep -v scripts/upgrade-database.js | wc -l
+const LEGACY_MEASURED_AFTER_SWITCH = 32;
 
 test('格 1｜登记表 kind 真的接上了：每个非豁免 kind 在生产代码里都有 newId(kind)', () => {
   // 注入什么变异会红：把某个已接线调用点（例 `newId('task')`）改回 `Utils.newID(20)`，
