@@ -223,6 +223,36 @@ const AGENT_ROUNDS_SHAPE_COLUMNS = Object.freeze([
  *    - check: 检查函数，返回 true 表示已存在，跳过迁移
  *    - migrate: 迁移函数，执行实际的数据库变更
  */
+/** 外键是否仍存在（供 #1326 加宽步骤幂等地 DROP / 重建 FK）。 */
+async function fkConstraintExists(connection, name) {
+  const [rows] = await connection.execute(
+    `SELECT 1 FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+      WHERE CONSTRAINT_SCHEMA = ? AND CONSTRAINT_NAME = ? AND CONSTRAINT_TYPE = 'FOREIGN KEY'
+      LIMIT 1`,
+    [DB_CONFIG.database, name]
+  );
+  return rows.length > 0;
+}
+
+/** 安全删除外键：不存在则跳过（幂等），其余错误照抛。 */
+async function dropForeignKeyIdempotent(connection, fk) {
+  if (!(await fkConstraintExists(connection, fk.name))) return;
+  await connection.execute(
+    `ALTER TABLE \`${fk.t}\` DROP FOREIGN KEY \`${fk.name}\``
+  );
+  console.log(`  ⤵ Dropped FK ${fk.name} (${fk.t}.${fk.c}) for #1326 widen`);
+}
+
+/** 按原引用规则重建外键：已存在则跳过（幂等），两端此时同为 VARCHAR(32)。 */
+async function addForeignKeyIdempotent(connection, fk) {
+  if (await fkConstraintExists(connection, fk.name)) return;
+  await connection.execute(
+    `ALTER TABLE \`${fk.t}\` ADD CONSTRAINT \`${fk.name}\` FOREIGN KEY (\`${fk.c}\`) ` +
+    `REFERENCES \`${fk.rt}\` (\`${fk.rc}\`) ON DELETE ${fk.dr} ON UPDATE ${fk.ur}`
+  );
+  console.log(`  ✓ Re-added FK ${fk.name} (${fk.t}.${fk.c} -> ${fk.rt}.${fk.rc} ON DELETE ${fk.dr})`);
+}
+
 /**
  * issue #1326：需要加宽到 VARCHAR(32) 的 id 类列清单（32 列，与 init 基线
  * 与 upgrade 建表原文一一对应）。父表在前、子表在后，供下方幂等迁移步骤驱动。
@@ -4359,11 +4389,45 @@ const MIGRATIONS = [
       return rows.length === 0;
     },
     migrate: async (conn) => {
-      // FK 锁死：MySQL/MariaDB 要求 FK 两端类型（含长度）完全相同，且被引用的列
-      // 单独 ALTER 会直接报错。所以整步先关外键检查，在 try/finally 里把两端
-      // 一次改完，异常也要恢复，不用 DROP FOREIGN KEY 之类自作主张的修法。
+      // FK 锁死：MariaDB 对“参与外键的列”（父端或子端）做类型/长度 MODIFY 会抛
+      // ER_FK_COLUMN_CANNOT_CHANGE[_CHILD]，且该硬校验**不受 foreign_key_checks=0 影响**
+      // （dev 库 MariaDB 11.7.2 实测：@@FOREIGN_KEY_CHECKS=0 时仍拒改）。
+      // 故整步：FOREIGN_KEY_CHECKS=0 → 采集并 DROP 任一端落在本清单列上的全部 FK
+      // → 逐列加宽两端到 VARCHAR(32) → 按原引用规则 ADD CONSTRAINT 重建 FK。
+      // 全程 try/finally，异常也恢复 FOREIGN_KEY_CHECKS=1。本库 19 条受影响 FK 的两端
+      // 均在本清单内（无外部宽度不同的对端列），重建后两端同为 varchar(32)，引用一致。
       await conn.execute('SET FOREIGN_KEY_CHECKS = 0');
       try {
+        // 1) 采集“任一端在本清单列”的外键定义（含引用规则，供原样重建）。
+        const wid = WIDEN_ID_COLUMNS.flatMap((x) => [x.table, x.column]);
+        const pairs = WIDEN_ID_COLUMNS.map(() => '(?, ?)').join(', ');
+        const [fkRows] = await conn.execute(
+          `SELECT k.CONSTRAINT_NAME AS name, k.TABLE_NAME AS t, k.COLUMN_NAME AS c,
+                  k.REFERENCED_TABLE_NAME AS rt, k.REFERENCED_COLUMN_NAME AS rc,
+                  r.DELETE_RULE AS dr, r.UPDATE_RULE AS ur
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE k
+             JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS r
+               ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+            WHERE k.CONSTRAINT_SCHEMA = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL
+              AND ((k.TABLE_NAME, k.COLUMN_NAME) IN (${pairs})
+                OR (k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME) IN (${pairs}))
+            ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION`,
+          [DB_CONFIG.database, ...wid, ...wid]
+        );
+        // 本清单内均为单列外键；出现多列外键就显式报错，不自作主张拆列。
+        const fkByName = new Map();
+        for (const f of fkRows) {
+          if (fkByName.has(f.name)) {
+            throw new Error(`#1326 加宽遇到多列外键 ${f.name}，本步骤只处理单列外键，请人工处理`);
+          }
+          fkByName.set(f.name, f);
+        }
+        const fkList = [...fkByName.values()];
+        // 2) 删除这些外键（幂等）。
+        for (const f of fkList) {
+          await dropForeignKeyIdempotent(conn, f);
+        }
+        // 3) 逐列加宽到 VARCHAR(32)。
         for (const { table, column } of WIDEN_ID_COLUMNS) {
           const [rows] = await conn.execute(
             `SELECT CHARACTER_MAXIMUM_LENGTH AS len, IS_NULLABLE, COLUMN_COMMENT,
@@ -4384,6 +4448,10 @@ const MIGRATIONS = [
           if (def.COLUMN_COMMENT) ddl += ` COMMENT '${String(def.COLUMN_COMMENT).replace(/'/g, "''")}'`;
           await conn.execute(ddl);
           console.log(`  ✓ Widened ${table}.${column} to VARCHAR(32)`);
+        }
+        // 4) 按原引用规则重建外键（幂等）。
+        for (const f of fkList) {
+          await addForeignKeyIdempotent(conn, f);
         }
       } finally {
         await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
