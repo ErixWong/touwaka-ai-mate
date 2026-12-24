@@ -157,78 +157,78 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 
 | 前缀 | kind | 落在哪张表.哪一列 | 切换 |
 |------|------|------------------|------|
-| `usr` | `user` | `users.id` | — |
-| `upr` | `user_profile` | `user_profiles.id` | — |
-| `exp` | `expert` | `experts.id` | — |
-| `sol` | `solution` | `solutions.id` | — |
-| `tsk` | `task` | `tasks.id` | — |
-| `top` | `topic` | `topics.id` | — |
-| `msg` | `chat_message` | `messages.id`（列宽已 32） | legacy：现裸 `Utils.newID(20)` |
-| `req` | `chat_request` | `chat_requests.request_id`（64；被 `agent_*.request_id` / `llm_kit_run_checkpoint.run_id` 复制） | legacy：现 `req_`+newID，`req_` 待切 |
-| `arun` | `agent_run` | 兜底路径：`agent_run_`+20 | — |
-| `stcl` | `std_cleaning_run` | 兜底路径：standard-mgr 清洗 run | — |
-| `prv` | `provider` | `providers.id` | — |
-| `mdl` | `ai_model` | `ai_models.id` | — |
-| `skl` | `skill` | `skills.id` | — |
-| `skt` | `skill_tool` | `skill_tools.id` | — |
-| `skp` | `skill_parameter` | `skill_parameters.id` | — |
-| `usp` | `user_skill_parameter` | `user_skill_parameters.id` | — |
-| `rol` | `role` | `roles.id` | — |
-| `perm` | `permission` | `permissions.id` | — |
-| `dep` | `department` | `departments.id` | — |
-| `pos` | `position` | `positions.id` | — |
+| `usr` | `user` | `users.id` | 已切 newId(user) |
+| `upr` | `user_profile` | `user_profiles.id` | 已切 newId(user_profile) |
+| `exp` | `expert` | `experts.id` | 已切 newId(expert) |
+| `sol` | `solution` | `solutions.id` | 已切 newId(solution) |
+| `tsk` | `task` | `tasks.id` | 已切 newId(task) |
+| `top` | `topic` | `topics.id` | 已切 newId(topic) |
+| `msg` | `chat_message` | `messages.id`（列宽已 32） | 已切 newId(chat_message) |
+| `req` | `chat_request` | `chat_requests.request_id`（64；被 `agent_*.request_id` / `llm_kit_run_checkpoint.run_id` 复制） | 已切 newId(chat_request) |
+| `arun` | `agent_run` | 兜底路径：`agent_run_`+20 | 已切 newId(agent_run) |
+| `stcl` | `std_cleaning_run` | 兜底路径：standard-mgr 清洗 run | 已切 newId(std_cleaning_run) |
+| `prv` | `provider` | `providers.id` | 已切 newId(provider) |
+| `mdl` | `ai_model` | `ai_models.id` | 已切 newId(ai_model) |
+| `skl` | `skill` | `skills.id` | 已切 newId(skill) |
+| `skt` | `skill_tool` | `skill_tools.id` | 已切 newId(skill_tool) |
+| `skp` | `skill_parameter` | `skill_parameters.id` | 已切 newId(skill_parameter) |
+| `usp` | `user_skill_parameter` | `user_skill_parameters.id` | 已切 newId(user_skill_parameter) |
+| `rol` | `role` | `roles.id` | —（唯一生成点在 `scripts/init-database.js`，本切片禁改） |
+| `perm` | `permission` | `permissions.id` | —（唯一生成点在 `scripts/init-database.js`，本切片禁改） |
+| `dep` | `department` | `departments.id` | 已切 newId(department) |
+| `pos` | `position` | `positions.id` | 已切 newId(position) |
 | `kb` | `knowledge_base` | `knowledge_bases.id` | 本仓无活跃生成点（登记只为复活时强制走登记表） |
-| `kba` | `kb_article` | `kb_articles.id` | — |
-| `kbs` | `kb_section` | `kb_sections.id` | — |
-| `kbp` | `kb_paragraph` | `kb_paragraphs.id` | — |
-| `kbt` | `kb_tag` | `kb_tags.id` | — |
-| `att` | `attachment` | `attachments.id` | — |
-| `round` | `agent_round` | `agent_rounds.id` | legacy：现 `round_`+newID |
-| `atr` | `agent_transcript_round` | `agent_transcript_rounds.id` | legacy：现 `atr_`+newID |
-| `crs` | `cfa_rule_set` | `app_current_feature_rule_sets.id` | — |
-| `crg` | `cfa_rule_stage` | `app_current_feature_rule_stages.id` | — |
-| `cmr` | `contract_record` | `contract_v2_main_records.id` | — |
-| `cct` | `contract_content` | `app_contract_mgr_v2_content.content_id`（UNIQUE） | — |
-| `elb` | `els_library` | `app_els_libraries.id` | — |
-| `ewd` | `els_word` | `app_els_user_words.id` | — |
-| `esd` | `els_study_day` | `app_els_user_study_days.id` | — |
-| `ema` | `els_material` | `app_els_materials.id` | — |
-| `mcs` | `mcp_server` | `mcp_servers.id` | — |
-| `mcc` | `mcp_credential` | `mcp_credentials.id` | — |
-| `mtc` | `mcp_tools_cache` | `mcp_tools_cache.id` | — |
-| `doc` | `document` | `documents.id` | — |
-| `sr` | `doc_source_ref` | `documents.source_ref_id`（UNIQUE `uk_document_source` 成分） | — |
-| `dr` | `document_revision` | `document_revisions.id` | — |
-| `dc` | `document_collection` | `document_collections.id` | — |
-| `dol` | `doc_outline` | `document_outlines.id` | — |
-| `chk` | `document_chunk` | `document_chunks.id` | — |
-| `dpr` | `doc_process_run` | `doc_process_runs.id` | — |
-| `ocr` | `doc_ocr_result` | `doc_ocr_results.id` | — |
-| `oci` | `doc_ocr_image` | `doc_ocr_images.id` | — |
-| `dcr` | `doc_compare_run` | `doc_compare_runs.id` | — |
-| `dt` | `doc_tag` | `doc_tags.id` | — |
-| `dbi` | `doc_binding` | `app_doc_bindings.id` | — |
-| `mapp` | `mini_app` | `mini_apps.id`（`data.id \|\| 生成`：外部给了就用外部） | — |
-| `mar` | `mini_app_row` | `mini_app_rows.id`（`clientRecordId \|\| 生成`） | — |
-| `maf` | `mini_app_file` | `mini_app_files.id` | — |
-| `arec` | `app_record` | `app_invoice_mgr_records.id` / `app_contract_mgr_records.id` 等自治表 | — |
-| `ast` | `app_state` | `app_state.id` | — |
-| `arh` | `app_row_handler` | `app_row_handlers.id` | — |
-| `acr` | `app_clock_registry` | `app_clock_registry.id` | — |
-| `tkr` | `app_tick_run` | `app_tick_run.id` | ⚠ `atr` 已占用，不许复用 |
-| `tkl` | `app_tick_log` | `app_tick_log.id` | — |
-| `ent` | `app_enterprise` | `app_enterprise.id` | — |
-| `nr` | `note_record` | `note_record.id` | legacy：现 `nr_`+newID(20) |
-| `std` | `standard` | `app_standard.id` | — |
-| `sra` | `standard_ref_anchor` | `app_standard_ref_anchor.id` | — |
-| `ans` | `anchored_section` | `app_standard_anchored_section.id` | — |
-| `cno` | `contract_org_node` | `contract_v2_org_nodes.id` | — |
-| `crow` | `contract_row` | `contract_v2_versions.row_id` / `app_contract_mgr_v2_rows.row_id` / `app_doc_bindings.row_id`（一个 id 落三张表） | — |
-| `cvv` | `contract_version` | `contract_v2_versions.id` | — |
-| `enb` | `els_notebook` | `app_els_notebooks.id` | — |
-| `erv` | `els_review` | `app_els_user_reviews.id` | — |
-| `esp` | `els_preference` | `app_els_user_preferences.id` | — |
-| `muc` | `mcp_user_credential` | `mcp_user_credentials.id` | — |
+| `kba` | `kb_article` | `kb_articles.id` | 本仓无活跃生成点 |
+| `kbs` | `kb_section` | `kb_sections.id` | 本仓无活跃生成点 |
+| `kbp` | `kb_paragraph` | `kb_paragraphs.id` | 本仓无活跃生成点 |
+| `kbt` | `kb_tag` | `kb_tags.id` | 本仓无活跃生成点 |
+| `att` | `attachment` | `attachments.id` | 已切 newId(attachment) |
+| `round` | `agent_round` | `agent_rounds.id` | 已切 newId(agent_round) |
+| `atr` | `agent_transcript_round` | `agent_transcript_rounds.id` | 已切 newId(agent_transcript_round) |
+| `crs` | `cfa_rule_set` | `app_current_feature_rule_sets.id` | 已切 newId(cfa_rule_set) |
+| `crg` | `cfa_rule_stage` | `app_current_feature_rule_stages.id` | 已切 newId(cfa_rule_stage) |
+| `cmr` | `contract_record` | `contract_v2_main_records.id` | 已切 newId(contract_record) |
+| `cct` | `contract_content` | `app_contract_mgr_v2_content.content_id`（UNIQUE） | 已切 newId(contract_content) |
+| `elb` | `els_library` | `app_els_libraries.id` | 已切 newId(els_library) |
+| `ewd` | `els_word` | `app_els_user_words.id` | 已切 newId(els_word) |
+| `esd` | `els_study_day` | `app_els_user_study_days.id` | 已切 newId(els_study_day) |
+| `ema` | `els_material` | `app_els_materials.id` | 已切 newId(els_material) |
+| `mcs` | `mcp_server` | `mcp_servers.id` | 已切 newId(mcp_server) |
+| `mcc` | `mcp_credential` | `mcp_credentials.id` | 已切 newId(mcp_credential) |
+| `mtc` | `mcp_tools_cache` | `mcp_tools_cache.id` | 已切 newId(mcp_tools_cache) |
+| `doc` | `document` | `documents.id` | 已切 newId(document) |
+| `sr` | `doc_source_ref` | `documents.source_ref_id`（UNIQUE `uk_document_source` 成分） | 已切 newId(doc_source_ref) |
+| `dr` | `document_revision` | `document_revisions.id` | 已切 newId(document_revision) |
+| `dc` | `document_collection` | `document_collections.id` | 已切 newId(document_collection) |
+| `dol` | `doc_outline` | `document_outlines.id` | 已切 newId(doc_outline) |
+| `chk` | `document_chunk` | `document_chunks.id` | 已切 newId(document_chunk) |
+| `dpr` | `doc_process_run` | `doc_process_runs.id` | 已切 newId(doc_process_run) |
+| `ocr` | `doc_ocr_result` | `doc_ocr_results.id` | 已切 newId(doc_ocr_result) |
+| `oci` | `doc_ocr_image` | `doc_ocr_images.id` | 已切 newId(doc_ocr_image) |
+| `dcr` | `doc_compare_run` | `doc_compare_runs.id` | 已切 newId(doc_compare_run) |
+| `dt` | `doc_tag` | `doc_tags.id` | 本仓无活跃生成点 |
+| `dbi` | `doc_binding` | `app_doc_bindings.id` | 已切 newId(doc_binding) |
+| `mapp` | `mini_app` | `mini_apps.id`（`data.id \|\| 生成`：外部给了就用外部） | 已切 newId(mini_app)（外部值优先） |
+| `mar` | `mini_app_row` | `mini_app_rows.id`（`clientRecordId \|\| 生成`） | 已切 newId(mini_app_row)（外部值优先） |
+| `maf` | `mini_app_file` | `mini_app_files.id` | 已切 newId(mini_app_file) |
+| `arec` | `app_record` | `app_invoice_mgr_records.id` / `app_contract_mgr_records.id` 等自治表 | 已切 newId(app_record)（外部值优先） |
+| `ast` | `app_state` | `app_state.id` | 已切 newId(app_state) |
+| `arh` | `app_row_handler` | `app_row_handlers.id` | 已切 newId(app_row_handler) |
+| `acr` | `app_clock_registry` | `app_clock_registry.id` | 已切 newId(app_clock_registry) |
+| `tkr` | `app_tick_run` | `app_tick_run.id` | 已切 newId(app_tick_run)（⚠ 前缀用 `tkr`，不复用已占用的 `atr`） |
+| `tkl` | `app_tick_log` | `app_tick_log.id` | 已切 newId(app_tick_log) |
+| `ent` | `app_enterprise` | `app_enterprise.id` | 已切 newId(app_enterprise) |
+| `nr` | `note_record` | `note_record.id` | 已切 newId(note_record) |
+| `std` | `standard` | `app_standard.id` | 已切 newId(standard) |
+| `sra` | `standard_ref_anchor` | `app_standard_ref_anchor.id` | 已切 newId(standard_ref_anchor) |
+| `ans` | `anchored_section` | `app_standard_anchored_section.id` | 已切 newId(anchored_section) |
+| `cno` | `contract_org_node` | `contract_v2_org_nodes.id` | 已切 newId(contract_org_node) |
+| `crow` | `contract_row` | `contract_v2_versions.row_id` / `app_contract_mgr_v2_rows.row_id` / `app_doc_bindings.row_id`（一个 id 落三张表） | 已切 newId(contract_row)（一次生成三表复用） |
+| `cvv` | `contract_version` | `contract_v2_versions.id` | 已切 newId(contract_version) |
+| `enb` | `els_notebook` | `app_els_notebooks.id` | 已切 newId(els_notebook) |
+| `erv` | `els_review` | `app_els_user_reviews.id` | 已切 newId(els_review) |
+| `esp` | `els_preference` | `app_els_user_preferences.id` | 已切 newId(els_preference) |
+| `muc` | `mcp_user_credential` | `mcp_user_credentials.id` | 已切 newId(mcp_user_credential) |
 
 ### 不许登记（`newId()` 管不到，登记反而误导）
 
