@@ -2801,20 +2801,23 @@ const MIGRATIONS = [
   {
     name: 'app_invoice/contract extension tables FK migrate to autonomous tables',
     check: async (conn) => {
+      // issue #1331：库名不得硬编码。此前待查项把库名写死成默认库名，
+      // DB_NAME 不等于该默认名时 check 查的是别人的 schema ⇒ 恒判"已做过"，
+      // 本步骤在改名库上永不执行。库名一律取 DB_CONFIG.database（与 migrate() 同源）。
       const fks = [
-        { table: 'app_invoice_mgr_rows', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_invoice_mgr_items', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_content', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_rows', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_compares', col: 'row_id', expectDb: 'touwaka_mate' },
-        { table: 'app_contract_mgr_compares', col: 'target_row_id', expectDb: 'touwaka_mate' },
+        { table: 'app_invoice_mgr_rows', col: 'row_id' },
+        { table: 'app_invoice_mgr_items', col: 'row_id' },
+        { table: 'app_contract_mgr_content', col: 'row_id' },
+        { table: 'app_contract_mgr_rows', col: 'row_id' },
+        { table: 'app_contract_mgr_compares', col: 'row_id' },
+        { table: 'app_contract_mgr_compares', col: 'target_row_id' },
       ];
       for (const fk of fks) {
         const [rows] = await conn.execute(`
           SELECT REFERENCED_TABLE_NAME
           FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
-        `, [fk.expectDb, fk.table, fk.col]);
+        `, [DB_CONFIG.database, fk.table, fk.col]);
         if (rows.length > 0 && rows[0].REFERENCED_TABLE_NAME === 'mini_app_rows') {
           return false;
         }
