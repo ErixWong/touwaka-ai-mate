@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-24
+
+> 跟随上游 **`erix-agent` 0.39.0 → 0.39.1**（patch，issue #1205 / PR #1206）：TTL 折叠占位符与
+> `recall_ask` 的 `nextStep` 只在 `recall_read` 真的在工具面上时才提它；工具上下文新增 additive 键
+> `recallTools`。**无导出 / 选项名 / store 签名 / 默认值改动，零 DDL。**
+
+### 升级步骤
+
+1. `npm i` —— `erix-agent` 现为 `^0.39.1`（0.x caret 不跨 minor：`>=0.39.1 <0.40.0`）。
+2. 无需跑 `upgrade-database.js`（零 DDL）；无配置项变更。
+
+### Changed
+
+- **`erix-agent` 0.39.0 → 0.39.1** —— lock 只动 erix 条目；上游工具上下文新增 `recallTools`（本轮工具面命中的 `recall_read` / `recall_ask` 名字，每轮重算），宿主忽略未知键无需改动 (#1323)
+- **测试跟版** —— `loop-bridge.test.mjs` 的 executeTool context 逐键断言补 `recallTools: []`；导出面测试版本范围注释跟版 (#1323)
+
+### 说明
+
+- touwaka 未挂载 `recall_read` / `recall_ask`（`grep -rn "recall_read\|recall_ask" lib/ server/` 零命中）⇒ TTL 折叠占位符与 `recall_ask` `nextStep` 行为逐字不变。
+
 ## [0.7.0] - 2026-12-23
 
 > 主线是 **erix-agent 0.31 → 0.39 的宿主侧升级与适配**（#1323）：折叠只剩内置 `fold-llm`、
