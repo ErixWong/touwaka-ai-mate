@@ -52,7 +52,7 @@ export default class doc_ocr_result extends Model {
       comment: "OCR进度百分比"
     },
     main_markdown_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "平台主markdown附件ID",
       references: {
@@ -61,7 +61,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     raw_result_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "OCR原始结果附件ID",
       references: {
@@ -70,7 +70,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     deliverables_manifest_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "交付物清单附件ID",
       references: {
@@ -79,7 +79,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     middle_json_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "middle_json附件ID",
       references: {
@@ -88,7 +88,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     content_list_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "content_list附件ID",
       references: {
@@ -97,7 +97,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     content_list_v2_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "content_list_v2附件ID",
       references: {
@@ -106,7 +106,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     model_json_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "model_json附件ID",
       references: {
@@ -115,7 +115,7 @@ export default class doc_ocr_result extends Model {
       }
     },
     image_manifest_attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "图片清单附件ID",
       references: {

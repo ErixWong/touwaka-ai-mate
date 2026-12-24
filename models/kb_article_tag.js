@@ -5,7 +5,7 @@ export default class kb_article_tag extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     article_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true,
       comment: "文章ID",
@@ -15,7 +15,7 @@ export default class kb_article_tag extends Model {
       }
     },
     tag_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true,
       comment: "标签ID",

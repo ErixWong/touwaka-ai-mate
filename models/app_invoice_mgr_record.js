@@ -23,7 +23,7 @@ export default class app_invoice_mgr_record extends Model {
       allowNull: true
     },
     attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "附件ID"
     },

@@ -5,12 +5,12 @@ export default class kb_paragraph extends Model {
   static init(sequelize, DataTypes) {
   return super.init({
     id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       primaryKey: true
     },
     section_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "所属节",
       references: {

@@ -24,7 +24,7 @@ export default class mini_app_file extends Model {
       comment: "小程序ID（冗余）"
     },
     attachment_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: false,
       comment: "附件ID（关联attachments表）",
       references: {

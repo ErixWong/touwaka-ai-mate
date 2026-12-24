@@ -58,12 +58,12 @@ export default class user extends Model {
       defaultValue: "active"
     },
     department_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "所属部门"
     },
     position_id: {
-      type: DataTypes.STRING(20),
+      type: DataTypes.STRING(32),
       allowNull: true,
       comment: "职位ID",
       references: {
