@@ -284,9 +284,12 @@ test('格 2：upgrade 新增的幂等加宽步骤显式列出全部 32 列，且
 
   // (e) 收尾断言（防半途失败永久丢 FK）：重建之后必须逐条 fkConstraintExists 收集缺失，
   //     任何一条不在就 throw。注入变异：删掉这段收尾断言 / 把 throw 去掉 → 本格红。
+  //     遍历源允许 fkList 或 rebuildList：#1332 把「被子列目标清单替换掉的那几条」排除在重建
+  //     之外（否则 4b 删了它、收尾断言又要求它在，步骤自相矛盾地抛错）。本格管的是"逐条存在性
+  //     断言 + throw"这件事，不管变量名。
   assert.match(
     stepSrc,
-    /for \(const f of fkList\) \{\s*if \(!\(await fkConstraintExists\(conn, f\.name\)\)\) missingFks\.push/,
+    /for \(const f of (?:fkList|rebuildList)\) \{\s*if \(!\(await fkConstraintExists\(conn, f\.name\)\)\) missingFks\.push/,
     '收尾断言缺失：重建 FK 后必须逐条 fkConstraintExists 收集缺失外键（否则半途失败会静默丢外键）',
   );
   assert.match(
