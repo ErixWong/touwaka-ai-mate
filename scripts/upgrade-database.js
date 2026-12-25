@@ -296,6 +296,105 @@ const WIDEN_ID_COLUMNS = [
   { table: 'app_tick_run', column: 'id' },
 ];
 
+/**
+ * issue #1332：三个「先删后建外键」步骤的**显式目标清单**。
+ *
+ * 为什么要有显式清单（而不是像以前那样在 check 里问「旧引用是否消失」/「列宽是否够」）：
+ * 那种谓词在「DROP 已做、ADD 未做」的半途崩溃态下会直接判「已做过」，而 ADD 要建的外键
+ * 定义又是 migrate 运行期从**活库现捞**的——崩了就永远捞不到、外键不再被补回。改成显式
+ * 目标清单后，check 问的是「目标关系是否已就位」，migrate 按同一清单补齐，故可自愈。
+ *
+ * 条件化（避免把本清单变成**新的永不收敛步骤**，即类一的翻版）：
+ *   1) 两端表任一不存在 ⇒ 跳过该目标（这批 kb_* / doc_ocr_* 并非每个安装都有）；
+ *   2) 子列有孤立行（值非空且父表无匹配）⇒ 跳过（FK 物理上无法建立，migrate 也做不了，
+ *      属「无活可干 ⇒ 已做过」；例如 dev 上 app_contract_mgr_compares 的孤立 row_id/target_row_id）。
+ *
+ * 关系「是否已就位」一律按 (table.column → refTable.refColumn) 判定、**不按约束名**：auto 生成的
+ * 约束名跨库不稳定（同一关系在 dev 叫 fk_auto_21，在全新 init 库叫 *_ibfk_1）。
+ */
+const TARGET_FKS_1326 = Object.freeze([
+  { name: 'fk_doc_ocr_image_attachment', table: 'doc_ocr_images', column: 'attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_content_list_attachment', table: 'doc_ocr_results', column: 'content_list_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_content_list_v2_attachment', table: 'doc_ocr_results', column: 'content_list_v2_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_deliverables_manifest_attachment', table: 'doc_ocr_results', column: 'deliverables_manifest_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_image_manifest_attachment', table: 'doc_ocr_results', column: 'image_manifest_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_main_markdown_attachment', table: 'doc_ocr_results', column: 'main_markdown_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_middle_json_attachment', table: 'doc_ocr_results', column: 'middle_json_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_model_json_attachment', table: 'doc_ocr_results', column: 'model_json_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_doc_ocr_result_raw_result_attachment', table: 'doc_ocr_results', column: 'raw_result_attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_21', table: 'kb_articles', column: 'kb_id', refTable: 'knowledge_bases', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_19', table: 'kb_article_tags', column: 'article_id', refTable: 'kb_articles', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_20', table: 'kb_article_tags', column: 'tag_id', refTable: 'kb_tags', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_22', table: 'kb_paragraphs', column: 'section_id', refTable: 'kb_sections', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_23', table: 'kb_sections', column: 'article_id', refTable: 'kb_articles', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_24', table: 'kb_sections', column: 'parent_id', refTable: 'kb_sections', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_25', table: 'kb_tags', column: 'kb_id', refTable: 'knowledge_bases', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_auto_36', table: 'mini_app_files', column: 'attachment_id', refTable: 'attachments', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_position_department', table: 'positions', column: 'department_id', refTable: 'departments', refColumn: 'id', deleteRule: 'NO ACTION', updateRule: 'NO ACTION' },
+  { name: 'fk_user_position', table: 'users', column: 'position_id', refTable: 'positions', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+]);
+
+/** #1332：app_invoice/contract 扩展表 FK 从 mini_app_rows 迁到自治表的目标（migrate 内字面量的同源清单）。 */
+const EXTENSION_TABLE_FKS = Object.freeze([
+  { name: 'fk_app_invoice_mgr_rows_row_id', table: 'app_invoice_mgr_rows', column: 'row_id', refTable: 'app_invoice_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_app_invoice_mgr_items_row_id', table: 'app_invoice_mgr_items', column: 'row_id', refTable: 'app_invoice_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_app_contract_mgr_content_row_id', table: 'app_contract_mgr_content', column: 'row_id', refTable: 'app_contract_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_app_contract_mgr_rows_row_id', table: 'app_contract_mgr_rows', column: 'row_id', refTable: 'app_contract_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_app_contract_mgr_compares_row_id', table: 'app_contract_mgr_compares', column: 'row_id', refTable: 'app_contract_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_app_contract_mgr_compares_target_row_id', table: 'app_contract_mgr_compares', column: 'target_row_id', refTable: 'app_contract_mgr_records', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+]);
+
+/** #1332：attachments.created_by 加宽步骤的目标外键（1 条）。 */
+const ATTACHMENTS_CREATED_BY_FK = Object.freeze({ name: 'fk_attachments_created_by', table: 'attachments', column: 'created_by', refTable: 'users', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' });
+
+/** 目标外键关系是否已存在（按两端列匹配，**不**匹配约束名）。 */
+async function fkRelationshipPresent(connection, fk) {
+  const [rows] = await connection.execute(
+    `SELECT 1 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?
+        AND REFERENCED_TABLE_NAME = ? AND REFERENCED_COLUMN_NAME = ?
+      LIMIT 1`,
+    [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn]
+  );
+  return rows.length > 0;
+}
+
+/** 子列孤立行数：值非空但在父表无匹配的行数（>0 ⇒ 该 FK 无法建立）。调用方须先确认两端表存在。 */
+async function countOrphanRows(connection, fk) {
+  const [rows] = await connection.execute(
+    `SELECT COUNT(*) AS orphan_count FROM \`${fk.table}\` c
+       LEFT JOIN \`${fk.refTable}\` p ON c.\`${fk.column}\` = p.\`${fk.refColumn}\`
+      WHERE c.\`${fk.column}\` IS NOT NULL AND p.\`${fk.refColumn}\` IS NULL`
+  );
+  return Number(rows[0].orphan_count);
+}
+
+/**
+ * 返回「两端表都在、数据可满足（无孤立行）、但目标外键关系缺失」的目标 = 真正需要补的外键。
+ * 表不在或数据不可满足者被跳过（无活可干 ⇒ 已做过）。三个 FK 步骤共用此谓词核心。
+ */
+async function findUnsatisfiedFkTargets(connection, targets) {
+  const unsatisfied = [];
+  for (const fk of targets) {
+    if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) continue;
+    if (await fkRelationshipPresent(connection, fk)) continue;
+    if ((await countOrphanRows(connection, fk)) > 0) continue;
+    unsatisfied.push(fk);
+  }
+  return unsatisfied;
+}
+
+/** 补齐一条目标外键（按引用规则）：关系已存在则跳过（幂等），否则 ADD，ADD 失败照抛（进 failed）。 */
+async function ensureFkRelationship(connection, fk) {
+  if (await fkRelationshipPresent(connection, fk)) return false;
+  await connection.execute(
+    `ALTER TABLE \`${fk.table}\` ADD CONSTRAINT \`${fk.name}\` FOREIGN KEY (\`${fk.column}\`) ` +
+    `REFERENCES \`${fk.refTable}\` (\`${fk.refColumn}\`) ON DELETE ${fk.deleteRule} ON UPDATE ${fk.updateRule}`
+  );
+  console.log(`  ✓ Ensured FK ${fk.name} (${fk.table}.${fk.column} -> ${fk.refTable}.${fk.refColumn} ON DELETE ${fk.deleteRule})`);
+  return true;
+}
+
 const MIGRATIONS = [
   // ==================== 退役 remote-llm 技能 ====================
   {
@@ -2815,60 +2914,34 @@ const MIGRATIONS = [
   {
     name: 'app_invoice/contract extension tables FK migrate to autonomous tables',
     check: async (conn) => {
-      // issue #1331：库名不得硬编码。此前待查项把库名写死成默认库名，
-      // DB_NAME 不等于该默认名时 check 查的是别人的 schema ⇒ 恒判"已做过"，
-      // 本步骤在改名库上永不执行。库名一律取 DB_CONFIG.database（与 migrate() 同源）。
-      const fks = [
-        { table: 'app_invoice_mgr_rows', col: 'row_id' },
-        { table: 'app_invoice_mgr_items', col: 'row_id' },
-        { table: 'app_contract_mgr_content', col: 'row_id' },
-        { table: 'app_contract_mgr_rows', col: 'row_id' },
-        { table: 'app_contract_mgr_compares', col: 'row_id' },
-        { table: 'app_contract_mgr_compares', col: 'target_row_id' },
-      ];
-      for (const fk of fks) {
-        const [rows] = await conn.execute(`
-          SELECT REFERENCED_TABLE_NAME
-          FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
-          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
-        `, [DB_CONFIG.database, fk.table, fk.col]);
-        if (rows.length > 0 && rows[0].REFERENCED_TABLE_NAME === 'mini_app_rows') {
-          return false;
-        }
-      }
-      return true;
+      // #1332：旧谓词只问「列是否还引用 mini_app_rows」——崩在 DROP 后、ADD 前时列已不再
+      // 引用 mini_app_rows 却也丢了目标外键，旧谓词判「已做过」⇒ 永不补回。现改为问「目标关系
+      // 是否就位」：两端表都在、数据可满足（无孤立行）、外键却缺 ⇒ pending，由 migrate 补；
+      // 表不在或数据不可满足（如 dev 上 app_contract_mgr_compares 的孤立 row_id/target_row_id）
+      // ⇒ 无活可干 ⇒ 已做过。schema 一律取 DB_CONFIG.database（#1331：不硬编库名）。
+      const unsatisfied = await findUnsatisfiedFkTargets(conn, EXTENSION_TABLE_FKS);
+      return unsatisfied.length === 0;
     },
     migrate: async (conn) => {
-      const updates = [
-        { table: 'app_invoice_mgr_rows', col: 'row_id', ref: 'app_invoice_mgr_records', refCol: 'id' },
-        { table: 'app_invoice_mgr_items', col: 'row_id', ref: 'app_invoice_mgr_records', refCol: 'id' },
-        { table: 'app_contract_mgr_content', col: 'row_id', ref: 'app_contract_mgr_records', refCol: 'id' },
-        { table: 'app_contract_mgr_rows', col: 'row_id', ref: 'app_contract_mgr_records', refCol: 'id' },
-        { table: 'app_contract_mgr_compares', col: 'row_id', ref: 'app_contract_mgr_records', refCol: 'id' },
-        { table: 'app_contract_mgr_compares', col: 'target_row_id', ref: 'app_contract_mgr_records', refCol: 'id' },
-      ];
-      for (const u of updates) {
-        try {
-          const [fkRows] = await conn.execute(
-            `SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
-             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME = 'mini_app_rows'`,
-            [process.env.DB_NAME || 'touwaka_mate', u.table, u.col]
-          );
-          for (const fk of fkRows) {
-            try { await conn.execute(`ALTER TABLE \`${u.table}\` DROP FOREIGN KEY \`${fk.CONSTRAINT_NAME}\``); }
-            catch {}
-          }
-          try {
-            const fkName = `fk_${u.table}_${u.col}`;
-            await conn.execute(`ALTER TABLE \`${u.table}\` ADD CONSTRAINT \`${fkName}\` FOREIGN KEY (\`${u.col}\`) REFERENCES \`${u.ref}\`(\`${u.refCol}\`) ON DELETE CASCADE`);
-          } catch (e) {
-            console.log(`  ⚠ Skipped FK on ${u.table}.${u.col}: ${e.message}`);
-          }
-        } catch (e) {
-          console.log(`  ⚠ Skipped table ${u.table}: ${e.message}`);
+      // 按显式目标清单逐个自愈：关系已在 ⇒ 跳过；两端表缺一 ⇒ 跳过；有孤立行 ⇒ 无法建，跳过；
+      // 否则清掉本列残留旧外键（历史 mini_app_rows 引用）后 ADD 目标外键。DROP/ADD 不再吞错，
+      // 真错直接往上抛 ⇒ 进步骤 failed（#1332：半途失败不再静默）。
+      for (const u of EXTENSION_TABLE_FKS) {
+        if (!(await hasTable(conn, u.table)) || !(await hasTable(conn, u.refTable))) continue;
+        if (await fkRelationshipPresent(conn, u)) continue;
+        const orphans = await countOrphanRows(conn, u);
+        if (orphans > 0) {
+          console.log(`  ⚠ ${u.table}.${u.column} 有 ${orphans} 行孤立数据，外键无法建立，跳过（#1332 best-effort）`);
+          continue;
         }
+        await dropForeignKeysForColumn(conn, u.table, u.column);
+        await conn.execute(
+          `ALTER TABLE \`${u.table}\` ADD CONSTRAINT \`${u.name}\` FOREIGN KEY (\`${u.column}\`) ` +
+          `REFERENCES \`${u.refTable}\` (\`${u.refColumn}\`) ON DELETE ${u.deleteRule} ON UPDATE ${u.updateRule}`
+        );
+        console.log(`  ✓ Re-pointed ${u.table}.${u.column} FK → ${u.refTable}.${u.refColumn} (ON DELETE ${u.deleteRule})`);
       }
-      console.log('  ✓ Migrated extension table FKs from mini_app_rows to autonomous tables (best effort)');
+      console.log('  ✓ Migrated extension table FKs from mini_app_rows to autonomous tables');
     },
   },
 
@@ -3030,6 +3103,9 @@ const MIGRATIONS = [
   {
     name: 'attachments.created_by length upgrade',
     check: async (conn) => {
+      // #1332：旧谓词只看列宽 ≥ 32，DROP 后 ADD 前崩掉时列宽已够但外键没了 ⇒ 判「已做过」永不补。
+      // 加宽语义不变（列宽不足仍 pending）；额外要求目标外键 fk_attachments_created_by 就位
+      // （users 表在且数据可满足时）。
       if (!await hasTable(conn, 'attachments') || !await hasColumn(conn, 'attachments', 'created_by')) {
         return true;
       }
@@ -3039,17 +3115,24 @@ const MIGRATIONS = [
          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'attachments' AND COLUMN_NAME = 'created_by'`,
         [DB_CONFIG.database]
       );
-      return rows.length > 0 && Number(rows[0].len) >= 32;
+      if (rows.length === 0) return true;
+      if (Number(rows[0].len) < 32) return false;
+      const unsatisfied = await findUnsatisfiedFkTargets(conn, [ATTACHMENTS_CREATED_BY_FK]);
+      return unsatisfied.length === 0;
     },
     migrate: async (conn) => {
       await dropForeignKeysForColumn(conn, 'attachments', 'created_by');
       await conn.execute(`ALTER TABLE attachments MODIFY COLUMN created_by VARCHAR(32) DEFAULT NULL COMMENT '上传者ID'`);
+      // 建目标外键：仅当 users 在且数据可满足（无孤立 created_by 值）；ADD 失败不再吞，直接
+      // 往上抛进 failed（#1332 自愈）；孤立值使 FK 无法建立时记录并跳过（无活可干）。
       if (await hasTable(conn, 'users')) {
-        await safeExecute(
-          conn,
-          `ALTER TABLE attachments ADD CONSTRAINT fk_attachments_created_by FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL`,
-          ['Duplicate', 'already exists']
-        );
+        if ((await countOrphanRows(conn, ATTACHMENTS_CREATED_BY_FK)) === 0) {
+          await conn.execute(
+            `ALTER TABLE attachments ADD CONSTRAINT \`${ATTACHMENTS_CREATED_BY_FK.name}\` FOREIGN KEY (\`created_by\`) REFERENCES \`users\` (\`id\`) ON DELETE SET NULL`
+          );
+        } else {
+          console.log('  ⚠ attachments.created_by 有孤立值，外键无法建立，跳过（#1332 best-effort）');
+        }
       }
       console.log('  ✓ Upgraded attachments.created_by to VARCHAR(32)');
     }
@@ -4397,7 +4480,7 @@ const MIGRATIONS = [
     // `<前缀>_<20 字符主体>`（24–25 字符）。元数据级变更，无截断（现存 id 最长 20/23）。
     name: 'widen id columns to varchar(32) (#1326)',
     check: async (conn) => {
-      // 清单内列全部已达 32（或该库根本没有这张表）则跳过；逐列幂等。
+      // 列宽一半：清单内列全部已达 32（或该库根本没有这张表）则列宽达标；逐列幂等。
       const placeholders = WIDEN_ID_COLUMNS.map(() => '(?, ?)').join(', ');
       const [rows] = await conn.execute(
         `SELECT TABLE_NAME, COLUMN_NAME
@@ -4407,7 +4490,12 @@ const MIGRATIONS = [
             AND (TABLE_NAME, COLUMN_NAME) IN (${placeholders})`,
         [DB_CONFIG.database, ...WIDEN_ID_COLUMNS.flatMap((c) => [c.table, c.column])]
       );
-      return rows.length === 0;
+      if (rows.length > 0) return false;
+      // 外键一半（#1332）：目标清单里「两端表都在、数据可满足、外键却缺」的都补回才算完成
+      // （半途失败或人工 DROP 一条目标外键后自愈）。按表存在性条件化，避免缺 kb_*/doc_ocr_*
+      // 的库永不收敛；按关系而非约束名判定（auto 约束名跨库不稳定）。
+      const unsatisfied = await findUnsatisfiedFkTargets(conn, TARGET_FKS_1326);
+      return unsatisfied.length === 0;
     },
     migrate: async (conn) => {
       // FK 锁死：MariaDB 对“参与外键的列”（父端或子端）做类型/长度 MODIFY 会抛
@@ -4475,6 +4563,12 @@ const MIGRATIONS = [
         // 4) 按原引用规则重建外键（幂等）。
         for (const f of fkList) {
           await addForeignKeyIdempotent(conn, f);
+        }
+        // 4b) #1332 自愈：按显式目标清单补回「两端表都在、数据可满足、外键却缺」的目标（按表
+        //     存在性条件化）。半途失败或人工 DROP 一条目标外键后，check 会因缺该关系判 pending，
+        //     这里把它按引用规则补回（关系已在则 ensureFkRelationship 幂等跳过，不重复建）。
+        for (const fk of await findUnsatisfiedFkTargets(conn, TARGET_FKS_1326)) {
+          await ensureFkRelationship(conn, fk);
         }
         // 5) 收尾断言：逐条确认外键真的回来了。半途失败（例如某台库上子端列不在清单、
         //    宽度仍 20，重建 ADD CONSTRAINT 抛错）时列已加宽、check 只看「清单列是否全 32」
@@ -4746,6 +4840,13 @@ export {
   needsUpgrade,
   MIGRATIONS,
   WIDEN_ID_COLUMNS,
+  TARGET_FKS_1326,
+  EXTENSION_TABLE_FKS,
+  ATTACHMENTS_CREATED_BY_FK,
+  fkRelationshipPresent,
+  countOrphanRows,
+  findUnsatisfiedFkTargets,
+  ensureFkRelationship,
   parseUpgradeOptions,
   runMigrationSteps,
   summarizeUpgradeOutcome,
