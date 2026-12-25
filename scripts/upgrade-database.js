@@ -1535,6 +1535,14 @@ const MIGRATIONS = [
   {
     name: 'register contract-mgr-v2 to app_clock_registry',
     check: async (conn) => {
+      // #1332：谓词问「有没有未达标的对象」。这条登记只在 mini_apps 装了 contract-mgr-v2
+      // 时才该存在（见下方 migrate 的门控：mini_apps 无该行时 migrate 只打 Skipped、什么都不写）。
+      // 没装 ⇒ 无活可干 ⇒ 判已做过，不再每次启动空跑；日后 mini_apps 出现 contract-mgr-v2
+      // 且尚未登记 ⇒ 重新变 pending，由 migrate 补登记行（可再收敛，非一次性判定）。
+      const [apps] = await conn.execute(`
+        SELECT id FROM mini_apps WHERE id = 'contract-mgr-v2'
+      `);
+      if (apps.length === 0) return true;
       const [rows] = await conn.execute(`
         SELECT id FROM app_clock_registry WHERE app_id = 'contract-mgr-v2'
       `);
@@ -1668,10 +1676,13 @@ const MIGRATIONS = [
   {
     name: 'mini_apps contract-mgr-v2 set component',
     check: async (conn) => {
+      // #1332：只有「id=contract-mgr-v2 且 component 不达标（≠目标值或为 NULL）」的行才算未达标。
+      // 该行不存在 ⇒ 无活可干 ⇒ 判已做过；日后这行被插入且 component 不达标 ⇒ 重新变 pending。
       const [rows] = await conn.execute(`
         SELECT component FROM mini_apps WHERE id = 'contract-mgr-v2'
       `);
-      return rows.length > 0 && rows[0].component === 'ContractV2View';
+      if (rows.length === 0) return true;
+      return rows[0].component === 'ContractV2View';
     },
     migrate: async (conn) => {
       await conn.execute(`
@@ -1685,10 +1696,13 @@ const MIGRATIONS = [
   {
     name: 'mini_apps ocr-tool set component',
     check: async (conn) => {
+      // #1332：同 contract-mgr-v2——只有「id=ocr-tool 且 component 不达标」的行才算未达标；
+      // 该行不存在 ⇒ 判已做过，日后不达标再插入 ⇒ 重新变 pending。
       const [rows] = await conn.execute(`
         SELECT component FROM mini_apps WHERE id = 'ocr-tool'
       `);
-      return rows.length > 0 && rows[0].component === 'OcrToolView';
+      if (rows.length === 0) return true;
+      return rows[0].component === 'OcrToolView';
     },
     migrate: async (conn) => {
       await conn.execute(`
@@ -3395,10 +3409,9 @@ const MIGRATIONS = [
   {
     name: 'timeout.remote_llm migrate to timeout.internal_llm',
     check: async (conn) => {
-      const [newRows] = await conn.execute(
-        `SELECT setting_value FROM system_settings WHERE setting_key = 'timeout.internal_llm'`
-      );
-      if (newRows.length === 0) return false;
+      // #1332：迁移语义不变（有旧键就搬到 internal_llm 并删旧键）；谓词只问「还有没有
+      // 待搬的 timeout.remote_llm 键」。没有 ⇒ 无活可干 ⇒ 已做过（此前若新旧键都不存在会被
+      // 恒判未完成、每次启动空跑）；日后出现 timeout.remote_llm 旧键 ⇒ 重新变 pending。
       const [oldRows] = await conn.execute(
         `SELECT setting_value FROM system_settings WHERE setting_key = 'timeout.remote_llm'`
       );
@@ -3509,7 +3522,10 @@ const MIGRATIONS = [
     check: async (conn) => {
       const hasTableDocContentUnits = await hasTable(conn, 'doc_content_units');
       const hasTableDocumentRevisions = await hasTable(conn, 'document_revisions');
-      if (!hasTableDocContentUnits || !hasTableDocumentRevisions) return false;
+      // #1332：两表任一不存在 ⇒ migrate 自己也只是打「Skipping FK rebind」后 return（本就无活
+      // 可干）⇒ 判已做过，别再判未完成每次启动空跑；两表都在时沿用下方外键目标校验
+      // （version_id 上的外键必须存在且指向 document_revisions，否则 pending 由 migrate 重绑）。
+      if (!hasTableDocContentUnits || !hasTableDocumentRevisions) return true;
 
       const [rows] = await conn.execute(`
         SELECT REFERENCED_TABLE_NAME, CONSTRAINT_NAME
