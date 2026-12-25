@@ -387,6 +387,14 @@ async function findUnsatisfiedFkTargets(connection, targets) {
 /** 补齐一条目标外键（按引用规则）：关系已存在则跳过（幂等），否则 ADD，ADD 失败照抛（进 failed）。 */
 async function ensureFkRelationship(connection, fk) {
   if (await fkRelationshipPresent(connection, fk)) return false;
+  // #1332 评审：目标关系不在 ⇒ 同列上现存的外键必然是“指向别的父表”的历史引用。不清掉就直接
+  // ADD，会在同一列留下两条共存外键（旧那条仍按错父表级联）。只清该子列上的外键。
+  const dropped = await dropForeignKeysForColumn(connection, fk.table, fk.column);
+  if (dropped > 0) {
+    console.log(
+      `  ⚠ ${fk.table}.${fk.column} 上原有 ${dropped} 条指向别表的外键，先移除再补目标关系（#1332）`
+    );
+  }
   await connection.execute(
     `ALTER TABLE \`${fk.table}\` ADD CONSTRAINT \`${fk.name}\` FOREIGN KEY (\`${fk.column}\`) ` +
     `REFERENCES \`${fk.refTable}\` (\`${fk.refColumn}\`) ON DELETE ${fk.deleteRule} ON UPDATE ${fk.updateRule}`
@@ -4534,6 +4542,27 @@ const MIGRATIONS = [
           fkByName.set(f.name, f);
         }
         const fkList = [...fkByName.values()];
+        // #1332：**目标清单优先于「活库现捞」**。先算出本次真正要补的目标（两端表都在、数据可
+        // 满足、关系却缺）；采集到的外键里「子列在目标清单内、但指向的是别表」的那些属于要被
+        // 替换的历史引用：不参与第 4 步重建、也不纳入第 5 步收尾断言（否则会出现「4b 把它删了、
+        // 收尾断言又要求它在」的自相矛盾）。只在目标确实会被补上的列上替换：目标因孤立行建不成
+        // 时 findUnsatisfiedFkTargets 不返回它，该列原有外键照原样重建，不会被白删。
+        const targetsToEnsure = await findUnsatisfiedFkTargets(conn, TARGET_FKS_1326);
+        const isReplacedByTarget = (f) =>
+          targetsToEnsure.some(
+            (t) =>
+              t.table === f.t &&
+              t.column === f.c &&
+              !(t.refTable === f.rt && t.refColumn === f.rc)
+          );
+        const staleToReplace = fkList.filter(isReplacedByTarget);
+        const rebuildList = fkList.filter((f) => !isReplacedByTarget(f));
+        if (staleToReplace.length > 0) {
+          console.log(
+            `  ⚠ #1332：${staleToReplace.length} 条外键的子列在目标清单内但指向别表，按清单替换：` +
+              staleToReplace.map((f) => `${f.t}.${f.c}→${f.rt} (${f.name})`).join(', ')
+          );
+        }
         // 2) 删除这些外键（幂等）。
         for (const f of fkList) {
           await dropForeignKeyIdempotent(conn, f);
@@ -4560,21 +4589,21 @@ const MIGRATIONS = [
           await conn.execute(ddl);
           console.log(`  ✓ Widened ${table}.${column} to VARCHAR(32)`);
         }
-        // 4) 按原引用规则重建外键（幂等）。
-        for (const f of fkList) {
+        // 4) 按原引用规则重建外键（幂等；被目标清单替换掉的那几条不重建）。
+        for (const f of rebuildList) {
           await addForeignKeyIdempotent(conn, f);
         }
         // 4b) #1332 自愈：按显式目标清单补回「两端表都在、数据可满足、外键却缺」的目标（按表
         //     存在性条件化）。半途失败或人工 DROP 一条目标外键后，check 会因缺该关系判 pending，
         //     这里把它按引用规则补回（关系已在则 ensureFkRelationship 幂等跳过，不重复建）。
-        for (const fk of await findUnsatisfiedFkTargets(conn, TARGET_FKS_1326)) {
+        for (const fk of targetsToEnsure) {
           await ensureFkRelationship(conn, fk);
         }
         // 5) 收尾断言：逐条确认外键真的回来了。半途失败（例如某台库上子端列不在清单、
         //    宽度仍 20，重建 ADD CONSTRAINT 抛错）时列已加宽、check 只看「清单列是否全 32」
         //    ⇒ 重跑直接 Skipped，被 DROP 的外键永远不会再被补回。故这里主动抛出，不静默丢 FK。
         const missingFks = [];
-        for (const f of fkList) {
+        for (const f of rebuildList) {
           if (!(await fkConstraintExists(conn, f.name))) missingFks.push(f);
         }
         if (missingFks.length > 0) {
