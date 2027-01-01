@@ -624,6 +624,56 @@ test('⑤ B‴ 同列错规则 FK：按列 DROP 再按目标规则 ADD，不留�
   }
 });
 
+test('⑤ B‴ 故障注入：建表/补列/改类型/改可空/建索引/加 FK 各边界首次失败⇒记 failed，重跑自愈且 check true（验收 3）', async () => {
+  const boundaries = [
+    /^CREATE TABLE IF NOT EXISTS document_outlines \(/,
+    /^ALTER TABLE document_chunks ADD COLUMN outline_id/,
+    /^ALTER TABLE document_chunks MODIFY COLUMN content/,
+    /^ALTER TABLE document_chunks MODIFY COLUMN chunk_type/,
+    /^ALTER TABLE document_chunks ADD INDEX `idx_chunk_outline`/,
+    /ADD CONSTRAINT `fk_binding_revision`/,
+  ];
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    for (const boundary of boundaries) {
+      const inner = makeDocRebuildStub(docRebuildLegacyV1State());
+      let fired = false;
+      const conn = {
+        state: inner.state,
+        async execute(sql, params) {
+          const text = String(sql).replace(/\s+/g, ' ').trim();
+          if (!fired && boundary.test(text)) {
+            fired = true;
+            throw new Error(`注入失败 @ ${text.slice(0, 60)}`);
+          }
+          return inner.execute(sql, params);
+        },
+      };
+      // 手动编排两轮（不走 runMigrationSteps：它的失败归类另有 C 组用例钉），语义等价：
+      // check=false（待做）→ migrate 抱错 ⇒ 本轮 failed；下一轮从半途态重新 check ⇒ 自愈。
+      const round = async () => {
+        if (await STEP_REBUILD_V2.check(conn)) return { applied: true, done: true }; // 已收敛 ⇒ 本轮无活（skipped 语义）
+        try {
+          await STEP_REBUILD_V2.migrate(conn);
+        } catch {
+          return { applied: false, done: await STEP_REBUILD_V2.check(conn) };
+        }
+        return { applied: true, done: await STEP_REBUILD_V2.check(conn) };
+      };
+      const r1 = await round();
+      assert.equal(r1.applied, false, `${boundary.source}：首轮 migrate 必须抱错（不能被吞）`);
+      assert.equal(r1.done, false, `${boundary.source}：半途态 check 仍须 pending`);
+      const r2 = await round();
+      assert.equal(r2.applied, true);
+      assert.equal(r2.done, true, `${boundary.source}：重跑后必须收敛（半途态自愈）`);
+      assert.ok(fired, `注入点未被触发：${boundary.source}`);
+    }
+  } finally {
+    console.log = originalLog;
+  }
+});
+
 test('⑤ B‴ 静态守卫：check/migrate 共用规格常量，旧机制归零，单一 DDL 来源，notice 清单已注册', async () => {
   const checkSrc = STEP_REBUILD_V2.check.toString();
   const migrateSrc = STEP_REBUILD_V2.migrate.toString();
