@@ -93,9 +93,9 @@ test('时钟回拨不倒退：状态时间戳只许抬，不许拉回 Date.now()
   }
 });
 
-test('前缀登记表自检：恰 72 条、前缀互不撞、形状合法、长度装得下、核心 kind 逐一在册', () => {
+test('前缀登记表自检：恰 65 条、前缀互不撞、形状合法、长度装得下、核心 kind 逐一在册', () => {
   const entries = Object.entries(ID_PREFIXES);
-  assert.equal(entries.length, 72, `登记表 ${entries.length} 条，契约现验为 72 条（note_version/note_share_link/note_transaction 三表不存在已删）`);
+  assert.equal(entries.length, 65, `登记表 ${entries.length} 条，契约现验为 65 条（note_version/note_share_link/note_transaction 三表不存在已删；apps/els 删除后 7 个 els 前缀已删）`);
   const seen = new Map();
   for (const [kind, prefix] of entries) {
     assert.match(prefix, /^[a-z]{2,5}$/, `${kind} 的前缀形态非法（应为 2..5 位小写字母）：${prefix}`);
