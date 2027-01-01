@@ -5,7 +5,11 @@
  *   T1 = 判据 2 + V1（写入路径回归）+ V2（零破坏守卫）+ V4（幂等）
  *   T2 = 判据 3 / V3（半途态：8 条 FK 被旧 ⑤ 拆掉后必须全回来）
  *   T3 = 判据 1（全新安装：init Failed 0 ⇒ dry-run Pending 0、⑤ skipped、fk_binding_revision 在）
- *   T4 = 判据 4（孤儿 outline_id 不阻塞 / 同列错规则 FK 修复）
+ *   T4 = 判据 4（孤儿 outline_id 不阻塞 / 同列错规则 FK 修复 / 同名错定义索引拆重建）
+ *   T4c = 同名错定义索引（uk_revision_seq 非唯一冒充唯一）⇒ 按名 DROP 再按规格重建
+ *   M1  = fkRelationshipPresent 的 NO ACTION≡RESTRICT 归一回归（评审必修：init 建表原文
+ *         fk_position_department 是 RESTRICT，#1326 清单规格是 NO ACTION，不归一则全新
+ *         安装库上 widen #1326 永久 pending）
  *
  * 断言按 **B‴ 的新行为**写（非破坏补齐：不 DROP TABLE / 不 DROP FK / 不开 FOREIGN_KEY_CHECKS=0、
  * 数据一行不丢、chunk_type 保留但改可空、缺什么补什么、幂等重跑零 DDL）。在旧实现（DROP+CREATE
@@ -44,6 +48,10 @@ import mysql from 'mysql2/promise';
 import {
   MIGRATIONS,
   fkRelationshipPresent,
+  normalizeColumnType,
+  DOC_REBUILD_FKS,
+  collectFkTargetNotices,
+  formatFkTargetNotices,
 } from '../../scripts/upgrade-database.js';
 import { assertTestDatabase } from '../helpers/test-db-guard.mjs';
 
@@ -427,7 +435,8 @@ async function tableExists(conn, database, table) {
   )) > 0;
 }
 
-/** 列清单（迁移前形状用）；COLUMN_TYPE 归一：小写 + 去整型显示宽度（MySQL 8 报 int、MariaDB 报 int(11)）。 */
+/** 列清单（迁移前形状用）；列类型走**实现导出的** normalizeColumnType 归一（#1332 five 评审
+ * 可选 4：测试不再自持一份内联正则副本，防与实现漂移；小写 + 去整型显示宽度）。 */
 async function columnsOf(conn, database, table) {
   const [rows] = await conn.execute(
     `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE
@@ -438,7 +447,7 @@ async function columnsOf(conn, database, table) {
   );
   return rows.map((r) => ({
     name: r.COLUMN_NAME,
-    type: String(r.COLUMN_TYPE).toLowerCase().replace(/\b(tinyint|smallint|mediumint|bigint|int|integer)\(\d+\)/g, '$1'),
+    type: normalizeColumnType(r.COLUMN_TYPE),
     nullable: r.IS_NULLABLE,
   }));
 }
@@ -748,8 +757,20 @@ test('T1 v1 形状库：check false ⇒ migrate ⇒ 零破坏 + 数据逐行不�
     }
 
     // —— FK（按列对 + 删除规则核，不按约束名）——
+    // 评审可选 2：把测试自持的 REQUIRED_FKS 与实现的 DOC_REBUILD_FKS 钉死——桩测里
+    // 「ADD CONSTRAINT 的 9 条 = DOC_REBUILD_FKS 减 fk_chunk_revision」那条断言是自指的（实现
+    // 清单改了它跟着改），逐项比 {table,column,refTable,refColumn,deleteRule} 是这里唯一的外锚；
+    // 真库侧再按**实现规格**（DOC_REBUILD_FKS，不是本地副本）核一遍。
+    const pinFk = (fk) => `${fk.table}|${fk.column}|${fk.refTable}|${fk.refColumn}|${fk.deleteRule}`;
+    assert.equal(DOC_REBUILD_FKS.length, 10,
+      'DOC_REBUILD_FKS 应为 10 条（见实现注释：7 legacy + fk_binding_revision + chunks 自身 2）');
+    assert.deepEqual(
+      REQUIRED_FKS.map(pinFk),
+      DOC_REBUILD_FKS.map(pinFk),
+      'REQUIRED_FKS 与 DOC_REBUILD_FKS 必须逐项一致（{table,column,refTable,refColumn,deleteRule}）',
+    );
     const afterFks = await collectFks(conn, FIXTURE_DB);
-    for (const spec of REQUIRED_FKS) {
+    for (const spec of DOC_REBUILD_FKS) {
       assertFkSatisfied(afterFks, spec, 'T1：');
     }
     // 既有 FK 没消失：迁移前每个 (表,列,引用列,规则) 迁移后仍在
@@ -963,6 +984,14 @@ test('T4a 孤儿 outline_id：FK 缺失 + 数据不可满足 ⇒ check 判已做
     await step.migrate(conn);
     assert.equal(await step.check(conn), true);
 
+    // 评审可选 1（起点）：收敛态的 notice 出口必须干净（全仓 collectFkTargetNotices 零测试，
+    // 从这里开始咬：先钉「无事时不报」，再钉「有事时必报」）。
+    assert.deepEqual(
+      await collectFkTargetNotices(conn),
+      [],
+      '收敛态演练库不得报出任何「孤立行挡住 FK」notice（起点守卫，防下面的断言空转）',
+    );
+
     // 拆掉 fk_chunk_outline，再造一条孤儿 outline_id（FK 检查只在测试连接会话内短暂关，
     // 不进 ⑤ 的 SQL——零破坏守卫管的是⑤ 自己不许开 FKC=0）。
     await dropFkByColumnPair(conn, 'document_chunks', 'outline_id', 'T4a');
@@ -983,8 +1012,29 @@ test('T4a 孤儿 outline_id：FK 缺失 + 数据不可满足 ⇒ check 判已做
       '孤儿行挡住 fk_chunk_outline 时 ⑤ 必须判已做过（不可满足≠待做），不得造永久 pending',
     );
 
+    // 「数据不可满足 ⇒ 判已做过 + 不阻塞」的另一半承诺：这条阻塞必须在 collectFkTargetNotices
+    // 出口里可见（#1332 可见性约定；评审可选 1，该函数此前全仓零测试）。
+    const notices = await collectFkTargetNotices(conn);
+    const outlineNotice = notices.find((n) => n.table === 'document_chunks' && n.column === 'outline_id'
+      && n.refTable === 'document_outlines' && n.refColumn === 'id');
+    assert.ok(outlineNotice,
+      `collectFkTargetNotices 必须报出 fk_chunk_outline 的孤立行条目，实际：${JSON.stringify(notices)}`);
+    assert.equal(outlineNotice.orphans, 1, '孤立行数应为 1（那条 chk_orphan）');
+    assert.equal(
+      formatFkTargetNotices(notices),
+      'document_chunks.outline_id → document_outlines.id (orphans: 1)',
+      'notice 的格式化出口必须逐字报出该行（起点已钉收敛态为空，此处有且仅应有这一条）',
+    );
+    assert.ok(!notices.some((n) => n.table === 'document_chunks' && n.column === 'revision_id'),
+      '已就位的 FK（fk_chunk_revision）不得混进 notice');
+
     await step.migrate(conn); // 必须不抛
     assert.equal(await step.check(conn), true, '重跑后仍判已做过，不来回抖动');
+    assert.equal(
+      formatFkTargetNotices(await collectFkTargetNotices(conn)),
+      'document_chunks.outline_id → document_outlines.id (orphans: 1)',
+      'migrate 不得把 notice 修没（既不建 FK 也不删孤儿 ⇒ 可见性必须维持）',
+    );
 
     // 判据 4/S7：不自动删孤儿行、不静默清数据；documents 也必须一行没少
     assert.equal(
@@ -1031,6 +1081,20 @@ test('T4b 同列错规则 FK（SET NULL 被错建成 CASCADE）：check false �
     await step.migrate(guardConnection(conn, sqlLog));
     assert.equal(await step.check(conn), true, '修复后 check 必须 true');
 
+    // 评审可选 5：T4b 的破坏性 SQL 恰好等于 1 条 DROP FOREIGN KEY（就是拆那条错规则 FK），
+    // 不得顺手发 DROP TABLE / FOREIGN_KEY_CHECKS=0（复用 T1/T2 零破坏守卫的同一份模式，
+    // 口径从「0 条」换成「白名单计数」）。
+    const destructiveCounts = DESTRUCTIVE_PATTERNS
+      .map(({ label, re }) => `${label}:${sqlLog.filter((sql) => re.test(sql)).length}`)
+      .join(' ');
+    assert.equal(destructiveCounts, 'DROP TABLE:0 DROP FOREIGN KEY:1 SET FOREIGN_KEY_CHECKS = 0:0',
+      `T4b 破坏性 SQL 白名单被破坏：${destructiveCounts}`);
+    assert.match(
+      sqlLog.find((sql) => /DROP\s+FOREIGN\s+KEY/i.test(sql)),
+      /DROP\s+FOREIGN\s+KEY\s+`fk_binding_revision_wrongrule`/i,
+      '唯一那条 DROP FOREIGN KEY 必须是拆 fk_binding_revision_wrongrule 的',
+    );
+
     const after = await collectFks(conn, FIXTURE_DB);
     assertFkSatisfied(
       after,
@@ -1044,6 +1108,66 @@ test('T4b 同列错规则 FK（SET NULL 被错建成 CASCADE）：check false �
       await scalar(conn, `SELECT COUNT(*) FROM app_doc_bindings WHERE id = 'bd_v1' AND current_revision_id = 'rev_v1a'`),
       1,
       '修 FK 不许动数据行',
+    );
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+// ==================== T4c：同名错定义索引（评审可选 3） ====================
+
+test('T4c 同名错定义索引（uk_revision_seq 非唯一冒充唯一）：check false ⇒ migrate 按名 DROP 再按规格重建（唯一 + 列序 (revision_id, seq)）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    await buildV1Fixture(conn);
+    const step = stepRebuildV2();
+    await step.migrate(conn);
+    assert.equal(await step.check(conn), true, '前置：v1 库必须先收敛到 v2');
+
+    // 造「同名错定义」：uk_revision_seq 被换成同列序的**非唯一**索引（名字在、列在，
+    // 唯一性没了——只按名字查的旧判定会漏；v1 库里它是 UNIQUE KEY，拆了重建同名非唯一合法）。
+    await conn.execute('ALTER TABLE document_chunks DROP INDEX uk_revision_seq');
+    await conn.execute('CREATE INDEX uk_revision_seq ON document_chunks (revision_id, seq)');
+    const wrong = await indexDef(conn, FIXTURE_DB, 'document_chunks', 'uk_revision_seq');
+    assert.ok(wrong && wrong.unique === false, '前置：同名非唯一的 uk_revision_seq 已造成');
+
+    assert.equal(
+      await step.check(conn),
+      false,
+      '同名错定义索引（非唯一冒充唯一）必须判 pending（hasIndexDefinition 核唯一性+列序）',
+    );
+
+    // 这一步**合法地**发 DROP INDEX + ADD UNIQUE INDEX（零破坏守卫禁的是 DROP TABLE /
+    // DROP FOREIGN KEY / FKC=0，不在此路径上）。
+    const sqlLog = [];
+    await step.migrate(guardConnection(conn, sqlLog));
+    assertNoDestructiveSql(sqlLog, 'T4c 索引重建 migrate');
+    const dropIdx = sqlLog.filter((sql) => /DROP\s+INDEX/i.test(sql));
+    assert.equal(dropIdx.length, 1, `必须按名恰好 DROP 一次：${dropIdx.join(' | ')}`);
+    assert.match(dropIdx[0], /DROP INDEX `uk_revision_seq`/i, 'DROP 的必须是同名的那条错定义');
+    assert.ok(
+      sqlLog.some((sql) => /ADD UNIQUE INDEX `uk_revision_seq` \(`revision_id`, `seq`\)/i.test(sql)),
+      `必须按规格定义重建（UNIQUE + 列序 (revision_id, seq)），实际：${sqlLog.filter((s) => /ADD\s+(UNIQUE\s+)?INDEX/i.test(s)).join(' | ')}`,
+    );
+
+    assert.equal(await step.check(conn), true, '重建后 check 必须 true');
+    const fixed = await indexDef(conn, FIXTURE_DB, 'document_chunks', 'uk_revision_seq');
+    assert.equal(fixed.unique, true, 'uk_revision_seq 必须被重建为唯一');
+    assert.deepEqual(fixed.columns, ['revision_id', 'seq'], 'uk_revision_seq 列序必须是 (revision_id, seq)');
+
+    // 索引拆重建不许动数据；收敛后再跑一次必须零 DDL（幂等，防拆了建、建了又拆）。
+    assert.equal(await scalar(conn, 'SELECT COUNT(*) FROM document_chunks'), 2, '索引拆重建不许动数据行');
+    const sqlLog2 = [];
+    await step.migrate(guardConnection(conn, sqlLog2));
+    assert.deepEqual(
+      sqlLog2.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `修复后第二次 migrate 必须零 DDL，实际：${sqlLog2.filter(isDdlSql).join(' | ')}`,
     );
   } finally {
     if (conn) await conn.end().catch(() => {});
