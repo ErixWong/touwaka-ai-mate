@@ -248,7 +248,7 @@ class MessageController {
     )];
     if (requestIds.length === 0) return messageRows;
 
-    // agent_rounds/chat_tool_calls 模型未挂进 init-models（models/ 禁手改），走 raw query
+    // 走 raw query（按 request_id 批量查更直接；agent_rounds/chat_tool_calls 模型已随 #1327 挂进 init-models，这里不依赖它）
     const [toolCalls] = await this.db.sequelize.query(`
       SELECT tool_use_id, request_id, round_id, name, input_json, result_json, is_error, duration_ms, created_at
       FROM chat_tool_calls
