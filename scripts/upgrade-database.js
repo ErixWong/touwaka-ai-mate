@@ -3787,9 +3787,16 @@ const MIGRATIONS = [
     // 唯一约束改为「同文档 + 同版本」粒度：同文档不同版本可共存，同版本不重复纳管。
     // current_revision_id 为 NULL 时 MySQL 联合唯一不生效，与文档平台 NULL=版本未定 语义一致。
     name: 'app_standard unique index to document+revision',
-    // check 目标（#1332）：表不在 ⇒ migrate 本就无活可干 ⇒ 判已做过（原写法表不在时
-    // hasIndex 查询直接抛，被 runMigrationSteps 吞成 failed）；在表的前提下要求新联合唯一
-    // 索引在**且**旧 uk_app_standard_document 不在——DROP 过旧对象的步骤必须核实最终对象状态。
+    // check 目标（#1332），两件事分开说：
+    //  1) **表不在 ⇒ 判已做过**。原写法没这一步：表不存在时 `hasIndex` 只是查不到行（不抛），
+    //     check 返回 false ⇒ 每次启动都进 migrate 跑 ALTER ⇒ 被「表不存在」打进 failed
+    //     ⇒ 一条永远修不好的失败每次启动刷一次屏。
+    //  2) 要求新联合唯一索引在**且**旧 `uk_app_standard_document` 不在（DROP 过旧对象的步骤必须
+    //     核实最终对象状态）。⚠ 现查事实：这个旧索引名在**本仓历史里从未被创建过**
+    //     （`git log -S uk_app_standard_document` 只命中本步的 DROP 与 b0f136f 里的
+    //     `uk_app_standard_document_revision` 子串），所以「共存」只会来自人工改动或仓外建的库
+    //     ⇒ 这条核实是廉价保险，不是已知在野故障（对比：同批的 `uk_invoice_number` 在 2a17d19
+    //     的建表 DDL 里真出现过，那条才是真有残留风险）。
     check: async (conn) => {
       if (!await hasTable(conn, 'app_standard')) return true;
       const hasNewIndex = await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision');
@@ -3797,17 +3804,26 @@ const MIGRATIONS = [
       return hasNewIndex && !hasOldIndex;
     },
     migrate: async (conn) => {
+      let droppedOld = false;
+      let addedNew = false;
       // 旧唯一索引：存在才 DROP，且**不再用 safeExecute**——它默认吞 'foreign key constraint'，
       // MariaDB 的 errno 1553（索引被外键需要、删不掉）文案正好命中，会被静默判成做过（工单 B）。
       if (await hasIndex(conn, 'app_standard', 'uk_app_standard_document')) {
         await conn.execute('ALTER TABLE app_standard DROP INDEX uk_app_standard_document');
+        droppedOld = true;
       }
       // 新联合唯一索引：缺才建（幂等，重复 migrate 不报 1061）。
       if (!await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision')) {
         await conn.execute('ALTER TABLE app_standard ADD UNIQUE KEY uk_app_standard_document_revision (document_id, current_revision_id)');
+        addedNew = true;
       }
       await safeExecute(conn, 'ALTER TABLE app_standard ADD INDEX idx_document_id (document_id)');
-      console.log('  ✓ Dropped uk_app_standard_document → added uk_app_standard_document_revision (document_id, current_revision_id)');
+      // 日志只报真做过的事：原来无条件打「Dropped … → added …」，两个索引本来都在位时
+      // 它照样宣称加了一遍（实测在已收敛的库上会这么打）。
+      console.log(
+        `  ✓ ${droppedOld ? 'Dropped uk_app_standard_document' : 'uk_app_standard_document 本就不在'}` +
+          ` → ${addedNew ? 'added uk_app_standard_document_revision (document_id, current_revision_id)' : 'uk_app_standard_document_revision 已在'}`
+      );
     }
   },
 
