@@ -370,18 +370,84 @@ async function countOrphanRows(connection, fk) {
 }
 
 /**
+ * 目标外键的**前提对象**是否齐备：两端表都在、两端列也都在（#1332 评审必修 1）。
+ * countOrphanRows 直接引用两端列名，任一端列缺失（人工删列/半途崩掉的库）都会让它抛
+ * `Unknown column ... in 'WHERE'`；而「调用方只核了表没核列」时这个异常会掀掉整轮升级。
+ * 语义：缺前提 ⇒ 目标对象不存在 ⇒ 无活可干 ⇒ 调用方按「已做过」跳过，而不是失败。
+ */
+async function fkTargetSchemaPresent(connection, fk) {
+  if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) {
+    return false;
+  }
+  if (!(await hasColumn(connection, fk.table, fk.column))) return false;
+  if (!(await hasColumn(connection, fk.refTable, fk.refColumn))) return false;
+  return true;
+}
+
+/**
  * 返回「两端表都在、数据可满足（无孤立行）、但目标外键关系缺失」的目标 = 真正需要补的外键。
- * 表不在或数据不可满足者被跳过（无活可干 ⇒ 已做过）。三个 FK 步骤共用此谓词核心。
+ * 表或列不在（前提缺失）或数据不可满足者被跳过（无活可干 ⇒ 已做过）。三个 FK 步骤共用此谓词核心。
  */
 async function findUnsatisfiedFkTargets(connection, targets) {
   const unsatisfied = [];
   for (const fk of targets) {
-    if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) continue;
+    if (!(await fkTargetSchemaPresent(connection, fk))) continue;
     if (await fkRelationshipPresent(connection, fk)) continue;
     if ((await countOrphanRows(connection, fk)) > 0) continue;
     unsatisfied.push(fk);
   }
   return unsatisfied;
+}
+
+/**
+ * 三份目标外键清单（#1326 加宽步骤 / 扩展表 / attachments.created_by）合并去重。
+ * 去重口径：name + table + column（#1332 可见性扫描用；不改变三份清单本身）。
+ */
+function allFkTargetLists() {
+  const seen = new Set();
+  const merged = [];
+  for (const fk of [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK]) {
+    const key = `${fk.name}|${fk.table}|${fk.column}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...fk });
+  }
+  return merged;
+}
+
+/**
+ * 「两端表都在、目标关系缺失、但子列有孤立行」的目标 = 物理上建不成外键、只能人工清数据的那些。
+ * 不阻塞升级判定（needsUpgrade 不因此为真），只是必须让人看见（#1332）——否则这种态只出现在
+ * migrate 运行时的 ⚠ 日志里，而 needsUpgrade 为 false 时连那段日志都不会跑。
+ * @returns {Promise<Array<{name:string,table:string,column:string,refTable:string,refColumn:string,deleteRule:string,updateRule:string,orphans:number}>>}
+ */
+async function collectFkTargetNotices(connection) {
+  const notices = [];
+  for (const fk of allFkTargetLists()) {
+    if (!(await fkTargetSchemaPresent(connection, fk))) continue;
+    if (await fkRelationshipPresent(connection, fk)) continue;
+    const orphans = await countOrphanRows(connection, fk);
+    if (orphans > 0) notices.push({ ...fk, orphans });
+  }
+  return notices;
+}
+
+/**
+ * 纯函数：把 notices 排成可读文本（无库也能测）。最多列 max 条，其余汇总成「另有 K 条」。
+ * @param {Array<{table:string,column:string,refTable:string,refColumn:string,orphans:number}>} notices
+ * @param {number} max
+ * @returns {string} 每行 `<table>.<column> → <refTable>.<refColumn> (orphans: N)`；notices 为空返回 ''
+ */
+function formatFkTargetNotices(notices, max = 10) {
+  if (!Array.isArray(notices) || notices.length === 0) return '';
+  const limit = Number.isInteger(max) && max > 0 ? max : 10;
+  const lines = notices.slice(0, limit).map(
+    (n) => `${n.table}.${n.column} → ${n.refTable}.${n.refColumn} (orphans: ${n.orphans})`
+  );
+  const rest = notices.length - lines.length;
+  // #1335 评审：不得给「跑 --dry-run 看全量」这种空承诺——CLI 本身就是该入口，而它同样只列 10 条。
+  if (rest > 0) lines.push(`另有 ${rest} 条同类未列`);
+  return lines.join('\n');
 }
 
 /** 补齐一条目标外键（按引用规则）：关系已存在则跳过（幂等），否则 ADD，ADD 失败照抛（进 failed）。 */
@@ -2604,7 +2670,10 @@ const MIGRATIONS = [
       // 避免"列已补但旧 uk_invoice_number 索引未被替换"时迁移整体被跳过
       const hasUserCol = await hasColumn(conn, 'app_invoice_mgr_rows', 'user_id');
       const hasNewIndex = await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_user_invoice_number');
-      return hasUserCol && hasNewIndex;
+      // #1332：DROP 过旧索引的步骤必须核实**最终对象状态**——旧唯一索引 uk_invoice_number 还
+      // 和新的 uk_user_invoice_number 共存时不算做完（共存期间存量仍按旧的单列唯一约束去重）。
+      const hasOldIndex = await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_invoice_number');
+      return hasUserCol && hasNewIndex && !hasOldIndex;
     },
     migrate: async (conn) => {
       if (!await hasTable(conn, 'app_invoice_mgr_rows')) {
@@ -2683,16 +2752,21 @@ const MIGRATIONS = [
 
       // 索引迁移：删除旧 uk_invoice_number，新建 uk_user_invoice_number
       if (await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_invoice_number')) {
-        try {
-          await conn.execute('ALTER TABLE app_invoice_mgr_rows DROP INDEX uk_invoice_number');
-          console.log('  ✓ Dropped old index uk_invoice_number');
-        } catch (e) {
-          console.log(`  ⚠ Failed to drop uk_invoice_number: ${e.message}`);
-        }
+        // #1332：不再 try/catch 吞成 ⚠ 日志——旧唯一索引没掉干净就是没做完，抛出去进步骤 failed
+        await conn.execute('ALTER TABLE app_invoice_mgr_rows DROP INDEX uk_invoice_number');
+        console.log('  ✓ Dropped old index uk_invoice_number');
       }
 
+      // #1332：新唯一索引的 ADD 不再被 try/catch 吞成 ⚠：存量数据重复 ⇒ 唯一约束建不成
+      // ⇒ 就是要失败进 failed（让人去清数据），而不是打个日志判成功。
+      if (!await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_user_invoice_number')) {
+        await conn.execute(
+          'ALTER TABLE app_invoice_mgr_rows ADD UNIQUE KEY uk_user_invoice_number (user_id, invoice_number)'
+        );
+        console.log('  ✓ Added index uk_user_invoice_number to app_invoice_mgr_rows');
+      }
+      // 5 条二级索引保持宽松：它们不参与唯一性判定，建不成不影响对象状态收敛（工单 A）。
       const missingIndexes = [
-        { name: 'uk_user_invoice_number', def: 'UNIQUE KEY uk_user_invoice_number (user_id, invoice_number)' },
         { name: 'idx_user_id', def: 'INDEX idx_user_id (user_id)' },
         { name: 'idx_seller', def: 'INDEX idx_seller (seller_name)' },
         { name: 'idx_buyer', def: 'INDEX idx_buyer (buyer_name)' },
@@ -2935,7 +3009,9 @@ const MIGRATIONS = [
       // 否则清掉本列残留旧外键（历史 mini_app_rows 引用）后 ADD 目标外键。DROP/ADD 不再吞错，
       // 真错直接往上抛 ⇒ 进步骤 failed（#1332：半途失败不再静默）。
       for (const u of EXTENSION_TABLE_FKS) {
-        if (!(await hasTable(conn, u.table)) || !(await hasTable(conn, u.refTable))) continue;
+        // 前提（两端表+两端列）不齐 ⇒ 目标对象不存在 ⇒ 无活可干，跳过（#1332 评审必修 1：
+        // 只核表不核列会让下面的 countOrphanRows 抛 Unknown column，整步 failed）。
+        if (!(await fkTargetSchemaPresent(conn, u))) continue;
         if (await fkRelationshipPresent(conn, u)) continue;
         const orphans = await countOrphanRows(conn, u);
         if (orphans > 0) {
@@ -3133,7 +3209,7 @@ const MIGRATIONS = [
       await conn.execute(`ALTER TABLE attachments MODIFY COLUMN created_by VARCHAR(32) DEFAULT NULL COMMENT '上传者ID'`);
       // 建目标外键：仅当 users 在且数据可满足（无孤立 created_by 值）；ADD 失败不再吞，直接
       // 往上抛进 failed（#1332 自愈）；孤立值使 FK 无法建立时记录并跳过（无活可干）。
-      if (await hasTable(conn, 'users')) {
+      if (await fkTargetSchemaPresent(conn, ATTACHMENTS_CREATED_BY_FK)) {
         if ((await countOrphanRows(conn, ATTACHMENTS_CREATED_BY_FK)) === 0) {
           await conn.execute(
             `ALTER TABLE attachments ADD CONSTRAINT \`${ATTACHMENTS_CREATED_BY_FK.name}\` FOREIGN KEY (\`created_by\`) REFERENCES \`users\` (\`id\`) ON DELETE SET NULL`
@@ -3611,12 +3687,10 @@ const MIGRATIONS = [
   {
     name: 'rebind doc_content_units.version_id foreign key to document_revisions',
     check: async (conn) => {
-      const hasTableDocContentUnits = await hasTable(conn, 'doc_content_units');
-      const hasTableDocumentRevisions = await hasTable(conn, 'document_revisions');
-      // #1332：两表任一不存在 ⇒ migrate 自己也只是打「Skipping FK rebind」后 return（本就无活
-      // 可干）⇒ 判已做过，别再判未完成每次启动空跑；两表都在时沿用下方外键目标校验
-      // （version_id 上的外键必须存在且指向 document_revisions，否则 pending 由 migrate 重绑）。
-      if (!hasTableDocContentUnits || !hasTableDocumentRevisions) return true;
+      // #1332：表不在 ⇒ migrate 本就无活可干 ⇒ 判已做过；但 migrate 会做的对象（目标外键 +
+      // 具名索引）都必须被核实**存在**，否则半途态会被判完成、永不收敛。
+      if (!await hasTable(conn, 'doc_content_units')) return true;
+      if (!await hasTable(conn, 'document_revisions')) return true;
 
       const [rows] = await conn.execute(`
         SELECT REFERENCED_TABLE_NAME, CONSTRAINT_NAME
@@ -3627,8 +3701,11 @@ const MIGRATIONS = [
           AND REFERENCED_TABLE_NAME IS NOT NULL
       `);
 
-      if (rows.length === 0) return false;
-      return rows[0].REFERENCED_TABLE_NAME === 'document_revisions';
+      // #1332：必须**恰好一条**外键且指向 document_revisions（同列两条共存不算做完），
+      // 且具名索引 idx_doc_content_units_version_id 存在（工单 C）。
+      if (rows.length !== 1) return false;
+      if (rows[0].REFERENCED_TABLE_NAME !== 'document_revisions') return false;
+      return await hasIndex(conn, 'doc_content_units', 'idx_doc_content_units_version_id');
     },
     migrate: async (conn) => {
       const hasTableDocContentUnits = await hasTable(conn, 'doc_content_units');
@@ -3647,21 +3724,31 @@ const MIGRATIONS = [
           AND REFERENCED_TABLE_NAME IS NOT NULL
       `);
 
-      for (const row of rows) {
-        await safeExecute(conn, `ALTER TABLE doc_content_units DROP FOREIGN KEY ${row.CONSTRAINT_NAME}`);
+      // 具名索引：缺才建、建不了就抛（不再 safeExecute 吞成「成功」——它不在 check 就会判未完成）。
+      // 放在重建外键之前，保证 ADD FK 时已有可用索引，不会被 InnoDB 自动起名建出冗余索引。
+      if (!await hasIndex(conn, 'doc_content_units', 'idx_doc_content_units_version_id')) {
+        await conn.execute('ALTER TABLE doc_content_units ADD INDEX idx_doc_content_units_version_id (version_id)');
+        console.log('  ✓ Added index idx_doc_content_units_version_id to doc_content_units');
       }
 
-      const [indexes] = await conn.execute(`SHOW INDEX FROM doc_content_units WHERE Key_name = 'fk_unit_version'`);
-      if (indexes.length > 0) {
-        await safeExecute(conn, `ALTER TABLE doc_content_units DROP INDEX fk_unit_version`);
+      // #1332：外键已在目标关系（恰好一条且指向 document_revisions）⇒ 不重建，只补上面缺的索引。
+      const alreadyRebound = rows.length === 1 && rows[0].REFERENCED_TABLE_NAME === 'document_revisions';
+      if (!alreadyRebound) {
+        for (const row of rows) {
+          await safeExecute(conn, `ALTER TABLE doc_content_units DROP FOREIGN KEY ${row.CONSTRAINT_NAME}`);
+        }
+
+        const [indexes] = await conn.execute(`SHOW INDEX FROM doc_content_units WHERE Key_name = 'fk_unit_version'`);
+        if (indexes.length > 0) {
+          await safeExecute(conn, `ALTER TABLE doc_content_units DROP INDEX fk_unit_version`);
+        }
+        await conn.execute(`
+          ALTER TABLE doc_content_units
+          ADD CONSTRAINT fk_doc_content_units_revision
+          FOREIGN KEY (version_id) REFERENCES document_revisions(id)
+          ON DELETE CASCADE
+        `);
       }
-      await safeExecute(conn, `ALTER TABLE doc_content_units ADD INDEX idx_doc_content_units_version_id (version_id)`);
-      await conn.execute(`
-        ALTER TABLE doc_content_units
-        ADD CONSTRAINT fk_doc_content_units_revision
-        FOREIGN KEY (version_id) REFERENCES document_revisions(id)
-        ON DELETE CASCADE
-      `);
 
       console.log('  ✓ Rebound doc_content_units.version_id → document_revisions.id');
     }
@@ -3718,13 +3805,43 @@ const MIGRATIONS = [
     // 唯一约束改为「同文档 + 同版本」粒度：同文档不同版本可共存，同版本不重复纳管。
     // current_revision_id 为 NULL 时 MySQL 联合唯一不生效，与文档平台 NULL=版本未定 语义一致。
     name: 'app_standard unique index to document+revision',
-    // check 目标：新联合唯一索引不存在时才需要迁移
-    check: async (conn) => await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision'),
+    // check 目标（#1332），两件事分开说：
+    //  1) **表不在 ⇒ 判已做过**。原写法没这一步：表不存在时 `hasIndex` 只是查不到行（不抛），
+    //     check 返回 false ⇒ 每次启动都进 migrate 跑 ALTER ⇒ 被「表不存在」打进 failed
+    //     ⇒ 一条永远修不好的失败每次启动刷一次屏。
+    //  2) 要求新联合唯一索引在**且**旧 `uk_app_standard_document` 不在（DROP 过旧对象的步骤必须
+    //     核实最终对象状态）。⚠ 现查事实：这个旧索引名在**本仓历史里从未被创建过**
+    //     （`git log -S uk_app_standard_document` 只命中本步的 DROP 与 b0f136f 里的
+    //     `uk_app_standard_document_revision` 子串），所以「共存」只会来自人工改动或仓外建的库
+    //     ⇒ 这条核实是廉价保险，不是已知在野故障（对比：同批的 `uk_invoice_number` 在 2a17d19
+    //     的建表 DDL 里真出现过，那条才是真有残留风险）。
+    check: async (conn) => {
+      if (!await hasTable(conn, 'app_standard')) return true;
+      const hasNewIndex = await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision');
+      const hasOldIndex = await hasIndex(conn, 'app_standard', 'uk_app_standard_document');
+      return hasNewIndex && !hasOldIndex;
+    },
     migrate: async (conn) => {
-      await safeExecute(conn, 'ALTER TABLE app_standard DROP INDEX uk_app_standard_document');
-      await conn.execute('ALTER TABLE app_standard ADD UNIQUE KEY uk_app_standard_document_revision (document_id, current_revision_id)');
+      let droppedOld = false;
+      let addedNew = false;
+      // 旧唯一索引：存在才 DROP，且**不再用 safeExecute**——它默认吞 'foreign key constraint'，
+      // MariaDB 的 errno 1553（索引被外键需要、删不掉）文案正好命中，会被静默判成做过（工单 B）。
+      if (await hasIndex(conn, 'app_standard', 'uk_app_standard_document')) {
+        await conn.execute('ALTER TABLE app_standard DROP INDEX uk_app_standard_document');
+        droppedOld = true;
+      }
+      // 新联合唯一索引：缺才建（幂等，重复 migrate 不报 1061）。
+      if (!await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision')) {
+        await conn.execute('ALTER TABLE app_standard ADD UNIQUE KEY uk_app_standard_document_revision (document_id, current_revision_id)');
+        addedNew = true;
+      }
       await safeExecute(conn, 'ALTER TABLE app_standard ADD INDEX idx_document_id (document_id)');
-      console.log('  ✓ Dropped uk_app_standard_document → added uk_app_standard_document_revision (document_id, current_revision_id)');
+      // 日志只报真做过的事：原来无条件打「Dropped … → added …」，两个索引本来都在位时
+      // 它照样宣称加了一遍（实测在已收敛的库上会这么打）。
+      console.log(
+        `  ✓ ${droppedOld ? 'Dropped uk_app_standard_document' : 'uk_app_standard_document 本就不在'}` +
+          ` → ${addedNew ? 'added uk_app_standard_document_revision (document_id, current_revision_id)' : 'uk_app_standard_document_revision 已在'}`
+      );
     }
   },
 
@@ -4756,6 +4873,17 @@ async function upgrade(args = process.argv.slice(2)) {
 
     const results = await runMigrationSteps(connection, { dryRun, step });
 
+    // #1332：孤立行导致「跳过补外键」的态必须可见。**新增键**，不动 applied/skipped/failed/pending。
+    // dry-run 与 apply 都要填：dry-run 正是运维看见这类态的主入口（needsUpgrade 不因此为真）。
+    // #1332 评审必修 1：本扫描跑在逐步 try/catch **之外**，故自己必须永不抛出——缺列/缺索引等
+    // 前提不满足时退化成「没有可看见的条目」，绝不掀掉整轮升级（不改退出码、不动四键）。
+    try {
+      results.notices = await collectFkTargetNotices(connection);
+    } catch (err) {
+      results.notices = [];
+      console.warn(`  ⚠ 目标外键可见性扫描失败，本轮不列同类条目：${err.message}`);
+    }
+
     if (!dryRun && !step) {
       // 创建图片存储目录
       const imagesDir = path.resolve(KB_IMAGES_ROOT);
@@ -4846,6 +4974,14 @@ if (isMainModule) {
     : upgrade;
   run()
     .then(result => {
+      // #1332：在 📊 Upgrade Summary 之后补打 notices（孤立行挡住的目标外键）。
+      // 不改变 exit code：这是数据问题（要人工清数据），不是升级失败。
+      const notices = Array.isArray(result?.notices) ? result.notices : [];
+      if (notices.length > 0) {
+        console.log(`\n⚠ 目标外键因孤立行未补：${notices.length} 条（数据问题，需人工清理；不阻塞升级判定）`);
+        formatFkTargetNotices(notices).split('\n').forEach(line => console.log(`  - ${line}`));
+      }
+
       // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
       // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
       // --dry-run 不等于 failed 恒为 0：`check()` 自己抛错也会进 failed（已有用例钉住），
@@ -4873,9 +5009,13 @@ export {
   EXTENSION_TABLE_FKS,
   ATTACHMENTS_CREATED_BY_FK,
   fkRelationshipPresent,
+  fkTargetSchemaPresent,
   countOrphanRows,
   findUnsatisfiedFkTargets,
   ensureFkRelationship,
+  allFkTargetLists,
+  collectFkTargetNotices,
+  formatFkTargetNotices,
   parseUpgradeOptions,
   runMigrationSteps,
   summarizeUpgradeOutcome,

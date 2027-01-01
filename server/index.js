@@ -331,13 +331,14 @@ class ApiServer {
       
       // 自动检查并执行数据库升级
       try {
-        const { upgrade, needsUpgrade, summarizeUpgradeOutcome } = await import('../scripts/upgrade-database.js');
+        const { upgrade, needsUpgrade, summarizeUpgradeOutcome, formatFkTargetNotices } = await import('../scripts/upgrade-database.js');
         if (await needsUpgrade()) {
           logger.info('Database schema upgrade needed, running upgrade...');
           // issue #1332：upgrade() 正常返回不等于成功——步骤失败被收进 results.failed。
           // 有失败就照失败报（不抛、不中断启动，保持“升级失败不阻止启动”的既有约定），
           // 只有真的 0 失败才打 "successfully"。
-          const outcome = summarizeUpgradeOutcome(await upgrade());
+          const result = await upgrade();
+          const outcome = summarizeUpgradeOutcome(result);
           if (!outcome.ok) {
             logger.error(`Database upgrade had ${outcome.failedCount} failed step(s):`);
             for (const line of outcome.detail.split('\n')) {
@@ -346,6 +347,16 @@ class ApiServer {
             logger.warn('Server will continue with failed migrations; run node scripts/upgrade-database.js after fixing');
           } else {
             logger.info('Database upgraded successfully');
+          }
+          // #1332 可见性：孤立行挡住的目标外键（物理上建不成、只能人工清数据）必须让人看见。
+          // 取舍：只在真跑过升级的这条分支里报——needsUpgrade() 为 false 的常规启动**不额外扫库**
+          // （启动窗口零成本）；这类态的可见性出口是 CLI dry-run/apply 与真跑过升级的那次启动。
+          const fkNotices = Array.isArray(result?.notices) ? result.notices : [];
+          if (fkNotices.length > 0) {
+            logger.warn(`Skipped ${fkNotices.length} target foreign key(s) due to orphan rows (data issue, needs manual cleanup; does not block upgrade):`);
+            for (const line of formatFkTargetNotices(fkNotices, 10).split('\n')) {
+              logger.warn(`  - ${line}`);
+            }
           }
         } else {
           logger.info('Database schema is up to date');
