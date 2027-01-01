@@ -26,14 +26,19 @@ function fakeConnection() {
 }
 
 function fakeMigration(name, { checked, migrated } = {}) {
+  // #1332-bg C：migrate 成功后 runMigrationSteps 会**重跑一次 check** 核实最终对象状态，
+  // 所以这里把假步骤做成“真会收敛”的：首次 check 报待做，migrate 之后报已做过。
+  // 否则一个永不收敛的假步骤按新规则必须进 failed（那正是 C 要拦的半成品）。
+  let migratedDone = false;
   return {
     name,
     async check(connection) {
       checked?.push(name);
       await connection.execute("SELECT 1");
-      return false;
+      return migratedDone; // migrate 前 false ⇒ 待执行；migrate 后 true ⇒ 已收敛
     },
     async migrate(connection) {
+      migratedDone = true;
       migrated?.push(name);
       await connection.execute("ALTER TABLE sample ADD COLUMN value INT");
     },
@@ -69,7 +74,8 @@ test("--step matches one case-insensitive name substring and skips the other two
 
   const results = await runMigrationSteps(connection, { ...options, migrations });
 
-  assert.deepEqual(checked, ["Target migration"]);
+  // #1332-bg C 之后，被应用的步骤 check 会被查两次（migrate 前一次、migrate 后自检一次）。
+  assert.deepEqual(checked, ["Target migration", "Target migration"]);
   assert.deepEqual(migrated, ["Target migration"]);
   assert.deepEqual(results.applied, ["Target migration"]);
   assert.deepEqual(results.skipped, ["first migration", "last migration"]);
@@ -122,7 +128,7 @@ function boomMigrateMigration(name, message) {
       return false; // false ⇒ 待执行
     },
     async migrate() {
-      throw new Error(message);
+      throw new Error(message); // migrate 直接报错 ⇒ 进不了重跑 check 那一步
     },
   };
 }

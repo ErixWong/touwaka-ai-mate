@@ -16,10 +16,17 @@ import {
   safeExecute,
   STANDARD_ANCHOR_TOOL_NAMES,
 } from '../../scripts/upgrade-database.js';
+import { assertTestDatabase } from '../helpers/test-db-guard.mjs';
 
 const DB_NAME = process.env.DB_NAME || '';
-const DB_ENABLED = Boolean(DB_NAME && process.env.DB_PASSWORD);
-const SKIP_DB = DB_ENABLED ? false : '连库测需要演练库（DB_NAME + DB_PASSWORD）';
+// 连库测会对靶库做 DROP INDEX / DROP COLUMN / DROP FOREIGN KEY / DELETE，所以只允许打在
+// 本单新建的演练库上。全量门禁（scripts/run-tests.mjs）默认用 DB_NAME=touwaka_mate 跑，
+// 不卡白名单就会把只读的 mate 改成半途态；llm_kit_test 同理（那不是本单的靶库）。
+const DRILL_DATABASES = ['touwaka_verify1332', 'touwaka_verify1332b', 'touwaka_verify1332c'];
+const DB_ENABLED = DRILL_DATABASES.includes(DB_NAME) && Boolean(process.env.DB_PASSWORD);
+const SKIP_DB = DB_ENABLED
+  ? false
+  : `连库测只打在演练库 ${DRILL_DATABASES.join('/')} 上（当前 DB_NAME=${DB_NAME || '未设置'}）`;
 
 function findStep(name) {
   const step = MIGRATIONS.find((m) => m.name === name);
@@ -351,6 +358,8 @@ test('C runMigrationSteps：migrate 把 check 从 false 变成 true ⇒ 记 Appl
 // ==================== 连库测（演练库）====================
 
 async function openDb() {
+  // 双保险：即使有人绕过上面的门控，建连前再硬断一次靶库在演练库白名单里。
+  assertTestDatabase(DB_NAME, { allowedDatabases: DRILL_DATABASES });
   return mysql.createConnection({
     host: process.env.DB_HOST || '127.0.0.1',
     port: Number(process.env.DB_PORT || 3306),
