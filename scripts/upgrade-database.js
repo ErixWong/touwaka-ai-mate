@@ -564,8 +564,12 @@ function parseToolParameters(raw) {
  * 把 `DELETE_RULE` 也核进公共判定——三个 FK 步骤与 ⑤ 共用，各调用点不再自写「FK 对不对」。
  * 只核 DELETE_RULE、**不核 UPDATE_RULE**：MariaDB 对**省略** ON UPDATE 的历史外键报
  * `RESTRICT`，而清单声明的 'NO ACTION' 是「显式写了才成立」的字面值，核 UPDATE_RULE 会把
- * 一堆形状正确的历史外键判成永久 pending。DELETE_RULE 的字面同样必须与建表原文一致
- * （实测 MariaDB 11.7：省略 ON DELETE ⇒ `RESTRICT`，显式 `ON DELETE NO ACTION` ⇒ `NO ACTION`）。
+ * 一堆形状正确的历史外键判成永久 pending。DELETE_RULE 字面同样要核，但 **`NO ACTION` 与
+ * `RESTRICT` 归一为等价**（InnoDB 语义相同；实测 MariaDB 11.7：省略 ON DELETE ⇒ `RESTRICT`，
+ * 显式 `ON DELETE NO ACTION` ⇒ `NO ACTION`）：#1332 five M1——`TARGET_FKS_1326` 里
+ * `fk_position_department` 规格写 `NO ACTION`，而 init-database.js 建表原文是 `ON DELETE
+ * RESTRICT`，不归一该归一对全新安装库永久判 pending（widen id columns #1326 卡死）。
+ * 除这一对外其余规则（CASCADE / SET NULL）仍逐字比对，「同列错规则」照旧判 pending。
  * `fk.deleteRule` 省略 ⇒ 退回只核列对（调用方没声明规则，就没有可核的事实）。
  */
 async function fkRelationshipPresent(connection, fk) {
@@ -585,9 +589,10 @@ async function fkRelationshipPresent(connection, fk) {
          ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
       WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.COLUMN_NAME = ?
         AND kcu.REFERENCED_TABLE_NAME = ? AND kcu.REFERENCED_COLUMN_NAME = ?
-        AND rc.DELETE_RULE = ?
+        AND (rc.DELETE_RULE = ?
+             OR (rc.DELETE_RULE IN ('NO ACTION', 'RESTRICT') AND ? IN ('NO ACTION', 'RESTRICT')))
       LIMIT 1`,
-    [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn, fk.deleteRule]
+    [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn, fk.deleteRule, fk.deleteRule]
   );
   return rows.length > 0;
 }
