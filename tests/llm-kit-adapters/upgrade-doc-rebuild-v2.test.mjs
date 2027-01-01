@@ -41,7 +41,10 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import mysql from 'mysql2/promise';
-import { MIGRATIONS } from '../../scripts/upgrade-database.js';
+import {
+  MIGRATIONS,
+  fkRelationshipPresent,
+} from '../../scripts/upgrade-database.js';
 import { assertTestDatabase } from '../helpers/test-db-guard.mjs';
 
 // ==================== 门控 ====================
@@ -1042,6 +1045,101 @@ test('T4b 同列错规则 FK（SET NULL 被错建成 CASCADE）：check false �
       1,
       '修 FK 不许动数据行',
     );
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+// ==================== M1（必修）：NO ACTION ≡ RESTRICT 归一的连库回归 ====================
+// 评审实测：init-database.js 的 `fk_position_department` 建表原文是 `ON DELETE RESTRICT`，而
+// `TARGET_FKS_1326` 规格写 `deleteRule: 'NO ACTION'`。fkRelationshipPresent 把 DELETE_RULE
+// 核进公共判定后，这条在全新安装库上把 `widen id columns to varchar(32) (#1326)` 判成永久
+// pending（修前实测 verify1332e：Pending 含 widen）。修法：判定里把 NO ACTION 与 RESTRICT
+// 归一（InnoDB 语义相同）。本用例就是防这条再漏的断言。
+// 库口径注：fkRelationshipPresent 与 widen 步骤内部按 DB_CONFIG.database（= 进程 env DB_NAME）
+// 过滤 INFORMATION_SCHEMA，本文件既有 T1–T4 已同此约束：连库门禁须用 DB_NAME=touwaka_verify1332v
+// 跑（与 FIXTURE_DB 同名），否则核的是别的 schema，本文件所有连库用例一起失真。
+
+/** init-database.js #29/#30 建表原文（逐字，含 FK 的 ON DELETE RESTRICT——全新安装库的真实形状）。 */
+const DDL_INIT_DEPARTMENTS = `
+  CREATE TABLE IF NOT EXISTS departments (
+    id VARCHAR(32) PRIMARY KEY,
+    name VARCHAR(100) NOT NULL COMMENT '部门名称',
+    parent_id VARCHAR(32) NULL COMMENT '父部门ID',
+    path VARCHAR(255) NULL COMMENT '层级路径，如 /1/2/3',
+    level INT DEFAULT 1 COMMENT '层级深度(1-4)',
+    sort_order INT DEFAULT 0 COMMENT '同级排序',
+    description TEXT NULL COMMENT '部门描述',
+    status ENUM('active', 'inactive') DEFAULT 'active',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_parent (parent_id),
+    INDEX idx_path (path),
+    INDEX idx_status (status),
+    UNIQUE INDEX uk_path (path)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='部门表'
+`;
+
+const DDL_INIT_POSITIONS = `
+  CREATE TABLE IF NOT EXISTS positions (
+    id VARCHAR(32) PRIMARY KEY,
+    name VARCHAR(100) NOT NULL COMMENT '职位名称',
+    department_id VARCHAR(32) NOT NULL COMMENT '所属部门',
+    is_manager BIT(1) DEFAULT b'0' COMMENT '是否为负责人职位',
+    sort_order INT DEFAULT 0 COMMENT '排序',
+    description TEXT NULL COMMENT '职位描述',
+    status ENUM('active', 'inactive') DEFAULT 'active',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_department (department_id),
+    INDEX idx_status (status),
+    CONSTRAINT fk_position_department FOREIGN KEY (department_id) REFERENCES departments(id) ON DELETE RESTRICT
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='职位表'
+`;
+
+test('M1 回归 NO ACTION≡RESTRICT：init 形状 fk_position_department（RESTRICT）对规格 NO ACTION 判 satisfied，widen #1326 在 init 形状库上 check true', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    // init 形状库（该 FK 口径的等价 fixture）：只建 departments + positions 两表——
+    // TARGET_FKS_1326 的其余目标在这个 schema 里前提缺失（表不在 ⇒ 判已做过），不会掺进来。
+    await conn.execute(DDL_INIT_DEPARTMENTS);
+    await conn.execute(DDL_INIT_POSITIONS);
+
+    // fixture 事实前置（防 fixture 悄悄变好让断言空转）：库里这条 FK 的 DELETE_RULE 真是 RESTRICT。
+    const fact = fksOnColumn(await collectFks(conn, FIXTURE_DB), 'positions', 'department_id')
+      .find((f) => f.rt === 'departments' && f.rc === 'id');
+    assert.ok(fact, '前置：fk_position_department 必须已建出');
+    assert.equal(fact.rule, 'RESTRICT', '前置：init 建表原文必须真报 RESTRICT（否则本用例验的不是 M1）');
+
+    const fkSpec = {
+      name: 'fk_position_department', table: 'positions', column: 'department_id',
+      refTable: 'departments', refColumn: 'id', deleteRule: 'NO ACTION', updateRule: 'NO ACTION',
+    };
+    // 归一判定：NO ACTION 规格对 RESTRICT 形状必须判 satisfied（修前这里是 false ⇒ widen 永久 pending）；
+    // RESTRICT 规格同理；其它规则的错配仍须判 pending。
+    assert.equal(await fkRelationshipPresent(conn, fkSpec), true,
+      'M1：规格 NO ACTION 对库内 RESTRICT 形状必须判 satisfied（InnoDB 里两者等价）');
+    assert.equal(await fkRelationshipPresent(conn, { ...fkSpec, deleteRule: 'RESTRICT' }), true,
+      'M1：规格 RESTRICT 对 RESTRICT 形状当然判 satisfied');
+    assert.equal(await fkRelationshipPresent(conn, { ...fkSpec, deleteRule: 'CASCADE' }), false,
+      '归一只并 NO ACTION/RESTRICT：CASCADE 错配仍须判 pending');
+    assert.equal(await fkRelationshipPresent(conn, { ...fkSpec, deleteRule: 'SET NULL' }), false,
+      'SET NULL 错配仍须判 pending');
+
+    // 真机口径（工单 M1）：init 形状库上 widen #1326 步骤 check 必须 true。
+    const stepWiden = MIGRATIONS.find((m) => m.name === 'widen id columns to varchar(32) (#1326)');
+    assert.ok(stepWiden, '缺少迁移步骤：widen id columns to varchar(32) (#1326)');
+    assert.equal(await stepWiden.check(conn), true,
+      'M1：全新安装（RESTRICT）形状库上 widen #1326 不得判 pending（修前 verify1332e 实测 pending）');
+
+    // 极性守卫：把这条 FK 整个拆掉 ⇒ check 必须转 false——证明上一条 true 不是「FK 不在也 true」的空转。
+    await dropFkByColumnPair(conn, 'positions', 'department_id', 'M1 极性');
+    assert.equal(await stepWiden.check(conn), false, 'FK 缺失（数据可满足）时 widen 仍必须判 pending');
   } finally {
     if (conn) await conn.end().catch(() => {});
     await dropIsolatedDb(root, FIXTURE_DB);
