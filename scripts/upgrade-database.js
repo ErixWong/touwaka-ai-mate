@@ -1523,10 +1523,11 @@ const MIGRATIONS = [
       return rows.length > 0;
     },
     migrate: async (conn) => {
-      // 注册技能
+      // 注册技能（mark 必写：#1332-bg A1 把「无 mark IS NULL 行」纳入 skills.mark 步骤的
+      // 最终对象状态后，本步不写 mark 就会每次安装都留下行让那一步永远判待做）
       await conn.execute(`
-        INSERT INTO skills (id, name, description, source_type, source_path, is_active, created_at, updated_at)
-        VALUES ('mcp-client', 'MCP Client', 'MCP 客户端驻留进程 - 管理多 MCP Server 连接（STDIO/HTTP Stream）', 'local', 'skills/mcp-client', 1, NOW(), NOW())
+        INSERT INTO skills (id, name, mark, description, source_type, source_path, is_active, created_at, updated_at)
+        VALUES ('mcp-client', 'MCP Client', 'mcp-client', 'MCP 客户端驻留进程 - 管理多 MCP Server 连接（STDIO/HTTP Stream）', 'local', 'skills/mcp-client', 1, NOW(), NOW())
       `);
       console.log('  ✓ Registered mcp-client skill');
 
@@ -1557,10 +1558,11 @@ const MIGRATIONS = [
     },
     migrate: async (conn) => {
       await conn.execute(`
-        INSERT INTO skills (id, name, description, source_type, source_path, is_active, created_at, updated_at)
-        VALUES ('agent-child-runner', 'Agent Child Runner', 'Agent 子任务驻留执行器 - 管理 Child Agent 异步运行状态并回调主服务执行', 'local', 'skills/agent-child-runner', 1, NOW(), NOW())
+        INSERT INTO skills (id, name, mark, description, source_type, source_path, is_active, created_at, updated_at)
+        VALUES ('agent-child-runner', 'Agent Child Runner', 'agent-child-runner', 'Agent 子任务驻留执行器 - 管理 Child Agent 异步运行状态并回调主服务执行', 'local', 'skills/agent-child-runner', 1, NOW(), NOW())
         ON DUPLICATE KEY UPDATE
           name = VALUES(name),
+          mark = COALESCE(NULLIF(mark, ''), VALUES(mark)),
           description = VALUES(description),
           source_type = VALUES(source_type),
           source_path = VALUES(source_path),
@@ -1660,6 +1662,13 @@ const MIGRATIONS = [
 
       // #1332-bg A4：原来 `if (hasStatus) return;` 会在「status 已在但索引没加」时直接早退，
       // 半途态永远收敛不了。改成：缺什么补什么，最后统一补索引（DDL 不吞错）。
+      if (hasStatus && hasUnderscoreStatus) {
+        // 统一本身已完成（status 在）却还挂着 _status ⇒ 这一步的收尾没做完。
+        // check 要求 _status 不在（DROP 过的对象必须核实它真的没了），这里补 DROP 才能收敛。
+        console.log('  ⚠️ status 已存在但遗留 _status 仍在，删除 _status 以收敛到最终状态');
+        await conn.execute(`ALTER TABLE mini_app_rows DROP COLUMN _status`);
+      }
+
       if (!hasStatus) {
         if (hasUnderscoreStatus) {
           if (isGenerated) {
@@ -5140,6 +5149,10 @@ export {
   upgrade,
   needsUpgrade,
   MIGRATIONS,
+  safeExecute,
+  KB_CREATOR_FK,
+  STANDARD_ANCHOR_TOOL_NAMES,
+  parseToolParameters,
   WIDEN_ID_COLUMNS,
   TARGET_FKS_1326,
   EXTENSION_TABLE_FKS,
