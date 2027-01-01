@@ -3428,7 +3428,11 @@ const MIGRATIONS = [
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档历史版本'
         `);
 
-        await safeExecute(conn, `ALTER TABLE documents ADD CONSTRAINT fk_document_current_revision FOREIGN KEY (id, current_revision_id) REFERENCES document_revisions(document_id, id) ON DELETE RESTRICT`);
+        // #1332-bg-b 必修 1：⑤ 是待重构的 legacy 步骤（见 #1332 ⑤ 方案），其 migrate 重建父表后
+        // 子表旧行会成为孤立行，ADD FK 只能 best-effort——必须显式传含 'foreign key constraint'
+        // 的忽略表；不传默认表会让这 9 处从「静默跳过」变成「失败一次后永久跳过」
+        // （⑤ 的 check 只看表/列，失败一次后下次启动判已做过 ⇒ FK 永远缺失且不再可见）。
+        await safeExecute(conn, `ALTER TABLE documents ADD CONSTRAINT fk_document_current_revision FOREIGN KEY (id, current_revision_id) REFERENCES document_revisions(document_id, id) ON DELETE RESTRICT`, ['Duplicate', 'already exists', 'foreign key constraint']);
 
         await conn.execute(`
           CREATE TABLE document_outlines (
@@ -3574,23 +3578,27 @@ const MIGRATIONS = [
         `);
 
         if (await hasTable(conn, 'app_doc_bindings')) {
-          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`);
-          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_revision FOREIGN KEY (current_revision_id) REFERENCES document_revisions(id) ON DELETE SET NULL`);
+          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同 :3431 处注释的理由）
+          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
+          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_revision FOREIGN KEY (current_revision_id) REFERENCES document_revisions(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
         }
 
         if (await hasTable(conn, 'doc_document_tags')) {
-          await safeExecute(conn, `ALTER TABLE doc_document_tags ADD CONSTRAINT fk_doctag_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`);
+          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
+          await safeExecute(conn, `ALTER TABLE doc_document_tags ADD CONSTRAINT fk_doctag_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
         }
 
         if (await hasTable(conn, 'doc_compare_runs')) {
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`);
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_base_rev FOREIGN KEY (base_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`);
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_target_rev FOREIGN KEY (target_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`);
+          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
+          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
+          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_base_rev FOREIGN KEY (base_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
+          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_target_rev FOREIGN KEY (target_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
         }
 
         if (await hasTable(conn, 'doc_compare_items')) {
-          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_base_chunk FOREIGN KEY (base_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`);
-          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_target_chunk FOREIGN KEY (target_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`);
+          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
+          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_base_chunk FOREIGN KEY (base_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
+          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_target_chunk FOREIGN KEY (target_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
         }
       } finally {
         await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
