@@ -82,6 +82,42 @@ async function getColumnType(connection, tableName, columnName) {
 }
 
 /**
+ * 列类型归一（#1332 five 第 4 条）：小写 + 折叠空白 + 去掉整数列的显示宽度。
+ * `COLUMN_TYPE` 在 MySQL 8 是**小写**（`varchar(32)`、`int`），MariaDB 则带显示宽度
+ * （`int(11)`）；`getColumnType` 直接返回原文，拿来逐字比对会因方言差造永久 pending。
+ * 只去整数族（int/tinyint/...）的 `(N)`——`decimal(10,2)` 的括号是精度语义，不许去。
+ */
+function normalizeColumnType(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b(tinyint|smallint|mediumint|integer|int|bigint)\(\d+\)/g, '$1');
+}
+
+/**
+ * 列**形状**是否达标（#1332 five 第 4 条；⑤ 的规格表 check 与 migrate 共用）：
+ * 只比 `COLUMN_TYPE`（经 {@link normalizeColumnType} 归一）与 `IS_NULLABLE`
+ * （给了 `columnDefault` 时再比 `COLUMN_DEFAULT`）；**不比** `COLUMN_COMMENT` /
+ * `ORDINAL_POSITION`——`'分段ID'` vs `'分块ID'` 这类注释差异与列序差异会造永久 pending，
+ * 而对可用性没有任何意义。`spec.type` 省略 ⇒ 不比类型（chunk_type 只要求可空）；
+ * 列不存在 ⇒ false。
+ */
+async function hasColumnDefinition(connection, tableName, spec) {
+  const [rows] = await connection.execute(
+    `SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [DB_CONFIG.database, tableName, spec.name]
+  );
+  if (rows.length === 0) return false;
+  const row = rows[0];
+  if (spec.type !== undefined && normalizeColumnType(row.COLUMN_TYPE) !== normalizeColumnType(spec.type)) return false;
+  if (spec.nullable !== undefined && (row.IS_NULLABLE === 'YES') !== Boolean(spec.nullable)) return false;
+  if (spec.columnDefault !== undefined && String(row.COLUMN_DEFAULT ?? '') !== String(spec.columnDefault)) return false;
+  return true;
+}
+
+/**
  * 检查外键是否存在
  */
 async function hasForeignKey(connection, tableName, constraintName) {
@@ -383,6 +419,115 @@ const ATTACHMENTS_CREATED_BY_FK = Object.freeze({ name: 'fk_attachments_created_
 const KB_CREATOR_FK = Object.freeze({ name: 'fk_kb_creator', table: 'knowledge_bases', column: 'creator_id', refTable: 'users', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' });
 
 /**
+ * issue #1332 five（方案 B‴）第 1 条：`document_outlines` / `doc_process_runs` 的**单一 DDL 来源**。
+ *
+ * 内容 = 旧 ⑤ 里这两张表的 `CREATE TABLE` 定义逐字，只加了 `IF NOT EXISTS`（工单允许的两种写法
+ * 之一）；`document_outlines table create` / `doc_process_runs table create` 两个建表步骤与 ⑤ 的
+ * 补齐执行**同一份常量**（⑤ 必须继续会建表：`--step` 按名字子串挑步骤，单跑 ⑤ 时 create 步骤
+ * 不会跑，缺父表会让补齐失败）。⑤ 自 B‴ 起不再 DROP/重建任何表，这两份 DDL 就是这两张表的
+ * 唯一形状，不存在第二处可漂移的副本。
+ */
+const DDL_DOCUMENT_OUTLINES = `CREATE TABLE IF NOT EXISTS document_outlines (
+          id VARCHAR(32) NOT NULL COMMENT '章节提取结果ID',
+          revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
+          title VARCHAR(500) NOT NULL COMMENT '章节标题',
+          description TEXT NULL COMMENT '章节摘要说明',
+          seq INT NOT NULL DEFAULT 0 COMMENT '顺序号',
+          from_line INT NOT NULL COMMENT '起始行号',
+          to_line INT NOT NULL COMMENT '结束行号',
+          original_text LONGTEXT NULL COMMENT '对应原文片段',
+          text_hash VARCHAR(128) NULL COMMENT '文本哈希',
+          byte_count INT NULL COMMENT '字节数',
+          token_count INT NULL COMMENT 'Token数',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+          PRIMARY KEY (id),
+          UNIQUE KEY uk_outline_revision_seq (revision_id, seq),
+          INDEX idx_outline_revision (revision_id),
+          CONSTRAINT fk_outline_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='章节提取结果表'`;
+
+const DDL_DOC_PROCESS_RUNS = `CREATE TABLE IF NOT EXISTS doc_process_runs (
+          id VARCHAR(32) NOT NULL COMMENT '处理运行记录ID',
+          revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
+          subject_type VARCHAR(64) NOT NULL COMMENT '处理对象表名',
+          subject_id VARCHAR(32) NOT NULL COMMENT '处理对象ID',
+          pipeline_step VARCHAR(32) NOT NULL COMMENT '处理步骤',
+          operation VARCHAR(32) NOT NULL COMMENT '执行动作',
+          initiated_by_type VARCHAR(32) NOT NULL COMMENT '触发来源类型',
+          initiated_by_id VARCHAR(32) NULL COMMENT '触发主体ID',
+          result_status VARCHAR(16) NOT NULL COMMENT '运行结果状态',
+          attempt_no INT NOT NULL DEFAULT 1 COMMENT '第几次尝试',
+          message TEXT NULL COMMENT '结果说明',
+          started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始处理时间',
+          finished_at DATETIME NULL COMMENT '结束处理时间',
+          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (id),
+          INDEX idx_revision_started (revision_id, started_at),
+          INDEX idx_step_result (pipeline_step, result_status, started_at),
+          INDEX idx_subject_started (subject_type, subject_id, started_at),
+          CONSTRAINT fk_doc_process_run_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档处理运行记录表'`;
+
+/**
+ * issue #1332 five（方案 B‴）第 2/3 条：⑤ `doc platform core tables rebuild v2` 的**目标规格表**。
+ * check 与 migrate 共用下面这几段常量，不再各写一套（照 TARGET_FKS_1326 的既有范式）。
+ *
+ * `DOC_REBUILD_CHUNK_COLUMNS`：v1 形状 `document_chunks` 补齐到 v2 所需的 5 列。
+ * `type`/`nullable` 是比较规格（经 normalizeColumnType 归一，不比注释/列序），`add` 是补列用的
+ * DDL 片段，逐字 = document_chunks v2 建表原文的同名片段（静态守卫钉住不许漂移）。
+ */
+const DOC_REBUILD_CHUNK_COLUMNS = Object.freeze([
+  { name: 'outline_id', type: 'varchar(32)', nullable: true, add: "outline_id VARCHAR(32) NULL COMMENT '所属章节提取结果ID'" },
+  { name: 'from_line', type: 'int', nullable: true, add: "from_line INT NULL COMMENT '起始行号'" },
+  { name: 'to_line', type: 'int', nullable: true, add: "to_line INT NULL COMMENT '结束行号'" },
+  { name: 'text_hash', type: 'varchar(128)', nullable: true, add: "text_hash VARCHAR(128) NULL COMMENT '文本哈希'" },
+  { name: 'byte_count', type: 'int', nullable: true, add: "byte_count INT NULL COMMENT '字节数'" },
+]);
+
+/** `content` 目标形状：v1 是 TEXT，v2 是 LONGTEXT（只扩宽，不收窄）。 */
+const DOC_REBUILD_CHUNK_CONTENT = Object.freeze({ name: 'content', type: 'longtext', nullable: true });
+
+/**
+ * legacy `chunk_type` 的**保留条件**：不 DROP（写入路径 lib/document-chunk-service.js 与
+ * lib/document-revision.service.js 的 DocumentChunk.create 不带该列，STRICT_TRANS_TABLES 下
+ * NOT NULL 无默认值会报 Field 'chunk_type' doesn't have a default value），但必须可空。
+ * 不声明 type ⇒ hasColumnDefinition 只核可空性（ENUM 的具体取值不构成行为差异）。
+ */
+const DOC_REBUILD_CHUNK_TYPE_RELAX = Object.freeze({ name: 'chunk_type', nullable: true });
+
+/** `document_chunks` 必须就位的索引定义（hasIndexDefinition 按唯一性 + 列序逐项核）。 */
+const DOC_REBUILD_CHUNK_INDEXES = Object.freeze([
+  { name: 'uk_revision_seq', unique: true, columns: ['revision_id', 'seq'] },
+  { name: 'idx_chunk_revision', unique: false, columns: ['revision_id'] },
+  { name: 'idx_chunk_emb_status', unique: false, columns: ['embedding_status'] },
+  { name: 'idx_chunk_outline', unique: false, columns: ['outline_id'] },
+]);
+
+/**
+ * ⑤ 的外键目标，共 **10 条 = 7 条 legacy FK**（旧 ⑤ 先 DROP 后建、各 create 步骤的 check
+ * 只看 hasTable，是**只有这里会修**的那批）**+ `fk_binding_revision`**（旧 ⑤ 独家维护，B‴ 起
+ * 也进 app_doc_bindings 的 create DDL，但仓外半崩溃库仍缺它，故照旧补齐）**+ `fk_chunk_revision`
+ * + `fk_chunk_outline`**（document_chunks 自身 2 条）——比方案 §2 清单的 8 条多出 chunks 自身
+ * 这 2 条：create 步骤 DDL 内联只在「表由 create 新建」时带上它们，仓外 v1 库的存量 chunks
+ * 表只能在这里补齐。
+ * 判定一律按「列对 + 删除规则」（fkRelationshipPresent），不按约束名；已注册进 allFkTargetLists()
+ * 使孤立行态能从 collectFkTargetNotices 出口看见（#1332 可见性约定）。
+ */
+const DOC_REBUILD_FKS = Object.freeze([
+  { name: 'fk_chunk_revision', table: 'document_chunks', column: 'revision_id', refTable: 'document_revisions', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_chunk_outline', table: 'document_chunks', column: 'outline_id', refTable: 'document_outlines', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_comp_items_base_chunk', table: 'doc_compare_items', column: 'base_unit_id', refTable: 'document_chunks', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_comp_items_target_chunk', table: 'doc_compare_items', column: 'target_unit_id', refTable: 'document_chunks', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+  { name: 'fk_comp_runs_document', table: 'doc_compare_runs', column: 'document_id', refTable: 'documents', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_comp_runs_base_rev', table: 'doc_compare_runs', column: 'base_version_id', refTable: 'document_revisions', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_comp_runs_target_rev', table: 'doc_compare_runs', column: 'target_version_id', refTable: 'document_revisions', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_doctag_document', table: 'doc_document_tags', column: 'document_id', refTable: 'documents', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_binding_document', table: 'app_doc_bindings', column: 'document_id', refTable: 'documents', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' },
+  { name: 'fk_binding_revision', table: 'app_doc_bindings', column: 'current_revision_id', refTable: 'document_revisions', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' },
+]);
+
+/**
  * #1332-bg A5：standard-anchor 技能应有的 12 个工具名（与 R4-2 的 INSERT 清单一一对应）。
  * check 用它核实「12 个工具行齐全」；改 migrate 的工具清单时必须同步这里。
  */
@@ -414,14 +559,43 @@ function parseToolParameters(raw) {
   return null;
 }
 
-/** 目标外键关系是否已存在（按两端列匹配，**不**匹配约束名）。 */
+/**
+ * 目标外键关系是否已存在（按两端列匹配 + **删除规则**匹配，**不**匹配约束名）。
+ *
+ * #1332 five：只核列对会漏「同列错规则」的外键（SET NULL 的位置被一条 CASCADE 冒充时，
+ * check 判已做过、级联行为却永久不对），故 JOIN `INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS`
+ * 把 `DELETE_RULE` 也核进公共判定——三个 FK 步骤与 ⑤ 共用，各调用点不再自写「FK 对不对」。
+ * 只核 DELETE_RULE、**不核 UPDATE_RULE**：MariaDB 对**省略** ON UPDATE 的历史外键报
+ * `RESTRICT`，而清单声明的 'NO ACTION' 是「显式写了才成立」的字面值，核 UPDATE_RULE 会把
+ * 一堆形状正确的历史外键判成永久 pending。DELETE_RULE 字面同样要核，但 **`NO ACTION` 与
+ * `RESTRICT` 归一为等价**（InnoDB 语义相同；实测 MariaDB 11.7：省略 ON DELETE ⇒ `RESTRICT`，
+ * 显式 `ON DELETE NO ACTION` ⇒ `NO ACTION`）：#1332 five M1——`TARGET_FKS_1326` 里
+ * `fk_position_department` 规格写 `NO ACTION`，而 init-database.js 建表原文是 `ON DELETE
+ * RESTRICT`，不归一该归一对全新安装库永久判 pending（widen id columns #1326 卡死）。
+ * 除这一对外其余规则（CASCADE / SET NULL）仍逐字比对，「同列错规则」照旧判 pending。
+ * `fk.deleteRule` 省略 ⇒ 退回只核列对（调用方没声明规则，就没有可核的事实）。
+ */
 async function fkRelationshipPresent(connection, fk) {
+  if (!fk.deleteRule) {
+    const [fallbackRows] = await connection.execute(
+      `SELECT 1 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?
+          AND REFERENCED_TABLE_NAME = ? AND REFERENCED_COLUMN_NAME = ?
+        LIMIT 1`,
+      [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn]
+    );
+    return fallbackRows.length > 0;
+  }
   const [rows] = await connection.execute(
-    `SELECT 1 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
-      WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?
-        AND REFERENCED_TABLE_NAME = ? AND REFERENCED_COLUMN_NAME = ?
+    `SELECT 1 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu
+       JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc
+         ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+      WHERE kcu.TABLE_SCHEMA = ? AND kcu.TABLE_NAME = ? AND kcu.COLUMN_NAME = ?
+        AND kcu.REFERENCED_TABLE_NAME = ? AND kcu.REFERENCED_COLUMN_NAME = ?
+        AND (rc.DELETE_RULE = ?
+             OR (rc.DELETE_RULE IN ('NO ACTION', 'RESTRICT') AND ? IN ('NO ACTION', 'RESTRICT')))
       LIMIT 1`,
-    [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn]
+    [DB_CONFIG.database, fk.table, fk.column, fk.refTable, fk.refColumn, fk.deleteRule, fk.deleteRule]
   );
   return rows.length > 0;
 }
@@ -467,13 +641,16 @@ async function findUnsatisfiedFkTargets(connection, targets) {
 }
 
 /**
- * 三份目标外键清单（#1326 加宽步骤 / 扩展表 / attachments.created_by）合并去重。
- * 去重口径：name + table + column（#1332 可见性扫描用；不改变三份清单本身）。
+ * 四份目标外键清单（#1326 加宽步骤 / 扩展表 / attachments.created_by / #1332 five ⑤ 文档平台
+ * 补齐 DOC_REBUILD_FKS）合并去重。
+ * 去重口径：name + table + column（#1332 可见性扫描用；不改变四份清单本身）。
+ * ⑤ 的 10 条必须在这里注册，否则它们被孤立行挡住时 collectFkTargetNotices 打不到（#1332
+ * 「数据不可满足 ⇒ 判已做过 + notice + 不阻塞」的出口约定）。
  */
 function allFkTargetLists() {
   const seen = new Set();
   const merged = [];
-  for (const fk of [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK]) {
+  for (const fk of [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK, ...DOC_REBUILD_FKS]) {
     const key = `${fk.name}|${fk.table}|${fk.column}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -2287,6 +2464,9 @@ const MIGRATIONS = [
   },
 
   // 30. document_revisions 复合外键 → documents.current_revision_id
+  // 本步骤是 `fk_document_current_revision` 的**唯一 owner**（#1332 five 评审可选 7）：旧版 ⑤ 里
+  // 还有一条同名的 safeExecute best-effort 兑底，B‴ 已删——这里失败/漏建再没有第二处会补，
+  // 只能由本步骤的 check 在每轮升级里以 pending 暴露。
   {
     name: 'documents current_revision_id fk to document_revisions',
     check: async (conn) => {
@@ -2299,33 +2479,69 @@ const MIGRATIONS = [
     }
   },
 
-  // 31. document_chunks - 文档分段表 (两层: paragraph / chunk)
+  // 30.1 document_outlines - 章节提取结果表（#1332 five B‴：原先只由 ⑤ 建，现提为独立 create 步骤）
+  // 依赖：内联 FK 指向 document_revisions ⇒ 必须在 'document_revisions table create' 之后；
+  // 'document_chunks table create' 的 v2 DDL 内联引用 document_outlines ⇒ 又必须在其之前。
+  {
+    name: 'document_outlines table create',
+    check: async (conn) => await hasTable(conn, 'document_outlines'),
+    migrate: async (conn) => {
+      // 建表语句全文 = DDL_DOCUMENT_OUTLINES（与 ⑤ 共用同一份，B‴ 单一 DDL 来源）。
+      // 字面量标记 CREATE TABLE document_outlines ()：init-database-baseline.test.mjs 的采集器
+      // 从 migrate.toString() 提取 CREATE TABLE 字面量来建「upgrade 建表目标表」护栏，删掉它
+      // 会让 document_outlines 从差集清单里消失、断言 3 变红。真正执行的只有下一行。
+      await conn.execute(DDL_DOCUMENT_OUTLINES);
+      console.log('  ✓ Created document_outlines table');
+    }
+  },
+
+  // 30.2 doc_process_runs - 文档处理运行记录表（#1332 five B‴：同上，原先只由 ⑤ 建）
+  {
+    name: 'doc_process_runs table create',
+    check: async (conn) => await hasTable(conn, 'doc_process_runs'),
+    migrate: async (conn) => {
+      // 同 document_outlines：全文在 DDL_DOC_PROCESS_RUNS；字面量标记 CREATE TABLE doc_process_runs ()
+      // 供 init-database-baseline.test.mjs 的采集器采集（勿删）。
+      await conn.execute(DDL_DOC_PROCESS_RUNS);
+      console.log('  ✓ Created doc_process_runs table');
+    }
+  },
+
+  // 31. document_chunks - 文档最终召回分块表（#1332 five B‴：建表形状直接产出 v2）
   {
     name: 'document_chunks table create',
     check: async (conn) => await hasTable(conn, 'document_chunks'),
     migrate: async (conn) => {
+      // v2 形状（逐字 = 旧 ⑤ 的重建 DDL）：相对 v1 去掉 chunk_type/metadata 两层结构列，
+      // 加 outline_id/from_line/to_line/text_hash/byte_count + idx_chunk_outline + fk_chunk_outline，
+      // content 改 LONGTEXT。仓外 v1 形状库由 ⑤ 幂等补齐（chunk_type 只放宽可空、不 DROP）。
       await conn.execute(`
         CREATE TABLE document_chunks (
-          id VARCHAR(32) NOT NULL COMMENT '分段ID',
+          id VARCHAR(32) NOT NULL COMMENT '分块ID',
           revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
-          chunk_type ENUM('paragraph','chunk') NOT NULL COMMENT '分段类型(两层结构)',
-          title VARCHAR(500) NULL COMMENT '标题',
-          content TEXT NULL COMMENT '内容',
+          outline_id VARCHAR(32) NULL COMMENT '所属章节提取结果ID',
+          title VARCHAR(500) NULL COMMENT '分块标题',
+          content LONGTEXT NULL COMMENT '分块内容',
           seq INT NOT NULL DEFAULT 0 COMMENT '顺序号',
+          from_line INT NULL COMMENT '起始行号',
+          to_line INT NULL COMMENT '结束行号',
+          text_hash VARCHAR(128) NULL COMMENT '文本哈希',
+          byte_count INT NULL COMMENT '字节数',
+          token_count INT NULL COMMENT 'Token数',
           embedding_vector VECTOR(1536) NULL COMMENT '向量数据',
           embedding_status ENUM('pending','processing','ready','error') NOT NULL DEFAULT 'pending' COMMENT '向量状态',
           embedding_model_id VARCHAR(32) NULL COMMENT '向量模型ID',
           embedded_at DATETIME NULL COMMENT '向量生成时间',
-          token_count INT NULL COMMENT 'Token数',
-          metadata JSON NULL COMMENT '扩展字段',
           created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           PRIMARY KEY (id),
           UNIQUE KEY uk_revision_seq (revision_id, seq),
           INDEX idx_chunk_revision (revision_id),
+          INDEX idx_chunk_outline (outline_id),
           INDEX idx_chunk_emb_status (embedding_status),
-          CONSTRAINT fk_chunk_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档分段'
+          CONSTRAINT fk_chunk_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE,
+          CONSTRAINT fk_chunk_outline FOREIGN KEY (outline_id) REFERENCES document_outlines(id) ON DELETE SET NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档最终召回分块表'
       `);
       console.log('  ✓ Created document_chunks table');
     }
@@ -2349,9 +2565,10 @@ const MIGRATIONS = [
   // 时 CREATE TABLE 完全不落地，而后续步骤照样跑完，所以再跑一次 upgrade 时父表
   // 已就位、三步全部成功（实测第二次 Applied 8 / Skipped 127 / Failed 0）—— 这个
   // "重跑自愈"只是掩盖，第一次交付的库是缺表的。
-  // 与本组之后的 'doc platform core tables rebuild v2'（FOREIGN_KEY_CHECKS=0 下
-  // drop/重建 documents 等父表，再按 hasTable 条件重挂这些 FK）的先后关系不变：
-  // 三步仍在它之前，与修复前的相对顺序一致。
+  // 与本组之后的 'doc platform core tables rebuild v2' 的先后关系不变（三步仍在它之前）：
+  // #1332 方案 B‴ 起该步骤是**幂等非破坏**的 legacy 补齐（缺表补表/缺列补列/缺 FK 按列对+
+  // 删除规则补），不再 FOREIGN_KEY_CHECKS=0 下 drop/重建 documents 等父表，也不再有半途
+  // DROP 掉这三步 FK 后 best-effort 重挂的路径——这 7 条 FK 的修复改由它的目标清单负责。
   // ------------------------------------------------------------------
   // 31.1 doc_document_tags - 文档标签关联表（#1190 起在此处建：依赖 documents / doc_tags）
   {
@@ -2458,7 +2675,8 @@ const MIGRATIONS = [
           INDEX idx_document (document_id),
           INDEX idx_revision (current_revision_id),
           INDEX idx_status (binding_status),
-          CONSTRAINT fk_binding_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+          CONSTRAINT fk_binding_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+          CONSTRAINT fk_binding_revision FOREIGN KEY (current_revision_id) REFERENCES document_revisions(id) ON DELETE SET NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='App文档绑定表'
       `);
       console.log('  ✓ Created app_doc_bindings table');
@@ -3396,268 +3614,107 @@ const MIGRATIONS = [
     }
   },
 
-  // ==================== 文档平台核心链路 V2 重建 ====================
+  // ==================== 文档平台核心链路 V2 legacy 补齐（#1332 方案 B‴）====================
+  // 本步骤自 B‴ 起**不再 DROP / 重建任何表**（旧版是 FOREIGN_KEY_CHECKS=0 下 DROP 7 张表重建，
+  // 对已收敛库是纯数据清空；半途崩溃会留下“7 条 legacy FK 已被 DROP、re-add 又被 1452 吞掉”
+  // 的永久盲区）。新装库的形状由 create 步骤直接产出（DDL_DOCUMENT_OUTLINES /
+  // DDL_DOC_PROCESS_RUNS / v2 document_chunks / app_doc_bindings 内联 fk_binding_revision），
+  // 这里只剩「仓外 v1 形状库的幂等非破坏补齐」，目标一律读模块级规格常量（与 check 同一份）：
+  //   · 缺表补表（两张，与 create 步骤共用同一份 DDL 常量；⑤ 保留建表能力是因为 --step 单跑）；
+  //   · document_chunks 缺列补列；content 只扩宽为 LONGTEXT；chunk_type 只放宽可空（不 DROP）；
+  //     metadata 保留不动；
+  //   · 缺索引补索引，同名错定义先按名 DROP 再按定义重建；
+  //   · 外键按「列对 + 删除规则」（fkRelationshipPresent）幂等补（DOC_REBUILD_FKS，同列错规则/
+  //     错父表由 ensureFkRelationship 按列 DROP 再按规则 ADD）；前提缺失或孤立行挡住的目标
+  //     跳过（数据不可满足 ⇒ 判已做过，notice 由 collectFkTargetNotices 出口，清单已注册进
+  //     allFkTargetLists）。FK documents 复合外键 fk_document_current_revision 由独立步骤
+  //     'documents current_revision_id fk to document_revisions' 负责（本步骤旧版里那条
+  //     safeExecute 已删）。
+  // 退役条件：所有受支持库上本步骤都 skipped（且两张表/新列都在）后可整步删除。
   {
     name: 'doc platform core tables rebuild v2',
     check: async (conn) => {
-      const hasOutlineTable = await hasTable(conn, 'document_outlines');
-      const hasRunTable = await hasTable(conn, 'doc_process_runs');
-      const hasOutlineId = await hasColumn(conn, 'document_chunks', 'outline_id');
-      const hasFromLine = await hasColumn(conn, 'document_chunks', 'from_line');
-      return hasOutlineTable && hasRunTable && hasOutlineId && hasFromLine;
+      // 最终对象状态：两张表在；document_chunks（表在才核，它的 create 步骤才是 owner）
+      // 的新列/content 扩宽/chunk_type 可空/索引定义全部达标；目标外键要么就位，要么
+      // 前提缺失/孤立行挡住（物理上建不成，无活可干）。
+      if (!(await hasTable(conn, 'document_outlines'))) return false;
+      if (!(await hasTable(conn, 'doc_process_runs'))) return false;
+      if (await hasTable(conn, 'document_chunks')) {
+        for (const col of DOC_REBUILD_CHUNK_COLUMNS) {
+          if (!(await hasColumnDefinition(conn, 'document_chunks', col))) return false;
+        }
+        if (!(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_CONTENT))) return false;
+        if (await hasColumn(conn, 'document_chunks', 'chunk_type')) {
+          if (!(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_TYPE_RELAX))) return false;
+        }
+        for (const idx of DOC_REBUILD_CHUNK_INDEXES) {
+          if (!(await hasIndexDefinition(conn, 'document_chunks', idx.name, idx))) return false;
+        }
+      }
+      return (await findUnsatisfiedFkTargets(conn, DOC_REBUILD_FKS)).length === 0;
     },
     migrate: async (conn) => {
-      await conn.execute('SET FOREIGN_KEY_CHECKS = 0');
-      try {
-        await dropForeignKeyIfExists(conn, 'doc_compare_items', 'fk_comp_items_base_chunk');
-        await dropForeignKeyIfExists(conn, 'doc_compare_items', 'fk_comp_items_target_chunk');
-        await dropForeignKeyIfExists(conn, 'doc_compare_runs', 'fk_comp_runs_document');
-        await dropForeignKeyIfExists(conn, 'doc_compare_runs', 'fk_comp_runs_base_rev');
-        await dropForeignKeyIfExists(conn, 'doc_compare_runs', 'fk_comp_runs_target_rev');
-        await dropForeignKeyIfExists(conn, 'doc_document_tags', 'fk_doctag_document');
-        await dropForeignKeyIfExists(conn, 'app_doc_bindings', 'fk_binding_document');
-        await dropForeignKeyIfExists(conn, 'app_doc_bindings', 'fk_binding_revision');
-
-        await safeExecute(conn, `DROP TABLE IF EXISTS doc_process_runs`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS document_outlines`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS doc_ocr_images`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS doc_ocr_results`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS document_chunks`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS document_revisions`);
-        await safeExecute(conn, `DROP TABLE IF EXISTS documents`);
-
-        await conn.execute(`
-          CREATE TABLE documents (
-            id VARCHAR(32) NOT NULL COMMENT '文档ID',
-            collection_id VARCHAR(32) NOT NULL COMMENT '所属文档集合ID',
-            current_revision_id VARCHAR(32) NULL COMMENT '当前版本ID',
-            doc_type ENUM('knowledge','contract','department_doc','standard') NOT NULL COMMENT '文档类型',
-            source_system VARCHAR(50) NOT NULL COMMENT '来源系统',
-            source_ref_id VARCHAR(32) NOT NULL COMMENT '来源主键',
-            title VARCHAR(500) NOT NULL COMMENT '文档标题',
-            processing_status ENUM('pending_ocr','ocr_processing','pending_clean','pending_outline','pending_chunk','pending_embedding','ready','error') NOT NULL DEFAULT 'pending_ocr' COMMENT '处理状态',
-            processing_error_code VARCHAR(64) NULL COMMENT '错误码',
-            processing_error_message TEXT NULL COMMENT '错误信息',
-            processing_retry_count INT NOT NULL DEFAULT 0 COMMENT '重试次数',
-            processing_updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '处理状态更新时间',
-            metadata JSON NULL COMMENT '扩展字段',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            UNIQUE KEY uk_document_source (source_system, source_ref_id),
-            INDEX idx_document_collection (collection_id),
-            INDEX idx_document_current_revision (current_revision_id),
-            INDEX idx_document_processing (processing_status, processing_updated_at),
-            INDEX idx_document_type_status (doc_type, processing_status),
-            CONSTRAINT fk_document_collection FOREIGN KEY (collection_id) REFERENCES document_collections(id) ON DELETE CASCADE
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档主表'
-        `);
-
-        await conn.execute(`
-          CREATE TABLE document_revisions (
-            id VARCHAR(32) NOT NULL COMMENT '版本ID',
-            document_id VARCHAR(32) NOT NULL COMMENT '所属文档ID',
-            revision_no INT NOT NULL COMMENT '机器版号',
-            revision_label VARCHAR(20) NULL COMMENT '展示版号(v1.0)',
-            revision_status ENUM('draft','review','approved','effective','expired','archived') NOT NULL DEFAULT 'draft' COMMENT '版本状态',
-            is_current TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否当前版本',
-            effective_from DATE NULL COMMENT '生效日期',
-            effective_to DATE NULL COMMENT '废止日期(NULL=长期有效)',
-            change_summary TEXT NULL COMMENT '变更摘要',
-            created_by VARCHAR(32) NOT NULL COMMENT '创建者ID',
-            approved_by VARCHAR(32) NULL COMMENT '审批者ID',
-            approved_at DATETIME NULL COMMENT '审批时间',
-            diff_status ENUM('pending','processing','ready','error') NOT NULL DEFAULT 'pending' COMMENT '版本差异状态(旁路)',
-            metadata JSON NULL COMMENT '扩展字段',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            UNIQUE KEY uk_revision_document_id (document_id, id),
-            UNIQUE KEY uk_document_revision_no (document_id, revision_no),
-            INDEX idx_revision_document_current (document_id, is_current),
-            INDEX idx_revision_status (revision_status),
-            INDEX idx_revision_diff_status (diff_status),
-            CONSTRAINT fk_revision_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
-            CONSTRAINT ck_revision_effective_date CHECK (effective_to IS NULL OR effective_to >= effective_from)
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档历史版本'
-        `);
-
-        // #1332-bg-b 必修 1：⑤ 是待重构的 legacy 步骤（见 #1332 ⑤ 方案），其 migrate 重建父表后
-        // 子表旧行会成为孤立行，ADD FK 只能 best-effort——必须显式传含 'foreign key constraint'
-        // 的忽略表；不传默认表会让这 9 处从「静默跳过」变成「失败一次后永久跳过」
-        // （⑤ 的 check 只看表/列，失败一次后下次启动判已做过 ⇒ FK 永远缺失且不再可见）。
-        await safeExecute(conn, `ALTER TABLE documents ADD CONSTRAINT fk_document_current_revision FOREIGN KEY (id, current_revision_id) REFERENCES document_revisions(document_id, id) ON DELETE RESTRICT`, ['Duplicate', 'already exists', 'foreign key constraint']);
-
-        await conn.execute(`
-          CREATE TABLE document_outlines (
-            id VARCHAR(32) NOT NULL COMMENT '章节提取结果ID',
-            revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
-            title VARCHAR(500) NOT NULL COMMENT '章节标题',
-            description TEXT NULL COMMENT '章节摘要说明',
-            seq INT NOT NULL DEFAULT 0 COMMENT '顺序号',
-            from_line INT NOT NULL COMMENT '起始行号',
-            to_line INT NOT NULL COMMENT '结束行号',
-            original_text LONGTEXT NULL COMMENT '对应原文片段',
-            text_hash VARCHAR(128) NULL COMMENT '文本哈希',
-            byte_count INT NULL COMMENT '字节数',
-            token_count INT NULL COMMENT 'Token数',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            UNIQUE KEY uk_outline_revision_seq (revision_id, seq),
-            INDEX idx_outline_revision (revision_id),
-            CONSTRAINT fk_outline_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='章节提取结果表'
-        `);
-
-        await conn.execute(`
-          CREATE TABLE document_chunks (
-            id VARCHAR(32) NOT NULL COMMENT '分块ID',
-            revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
-            outline_id VARCHAR(32) NULL COMMENT '所属章节提取结果ID',
-            title VARCHAR(500) NULL COMMENT '分块标题',
-            content LONGTEXT NULL COMMENT '分块内容',
-            seq INT NOT NULL DEFAULT 0 COMMENT '顺序号',
-            from_line INT NULL COMMENT '起始行号',
-            to_line INT NULL COMMENT '结束行号',
-            text_hash VARCHAR(128) NULL COMMENT '文本哈希',
-            byte_count INT NULL COMMENT '字节数',
-            token_count INT NULL COMMENT 'Token数',
-            embedding_vector VECTOR(1536) NULL COMMENT '向量数据',
-            embedding_status ENUM('pending','processing','ready','error') NOT NULL DEFAULT 'pending' COMMENT '向量状态',
-            embedding_model_id VARCHAR(32) NULL COMMENT '向量模型ID',
-            embedded_at DATETIME NULL COMMENT '向量生成时间',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            UNIQUE KEY uk_revision_seq (revision_id, seq),
-            INDEX idx_chunk_revision (revision_id),
-            INDEX idx_chunk_outline (outline_id),
-            INDEX idx_chunk_emb_status (embedding_status),
-            CONSTRAINT fk_chunk_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE,
-            CONSTRAINT fk_chunk_outline FOREIGN KEY (outline_id) REFERENCES document_outlines(id) ON DELETE SET NULL
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档最终召回分块表'
-        `);
-
-        await conn.execute(`
-          CREATE TABLE doc_process_runs (
-            id VARCHAR(32) NOT NULL COMMENT '处理运行记录ID',
-            revision_id VARCHAR(32) NOT NULL COMMENT '所属版本ID',
-            subject_type VARCHAR(64) NOT NULL COMMENT '处理对象表名',
-            subject_id VARCHAR(32) NOT NULL COMMENT '处理对象ID',
-            pipeline_step VARCHAR(32) NOT NULL COMMENT '处理步骤',
-            operation VARCHAR(32) NOT NULL COMMENT '执行动作',
-            initiated_by_type VARCHAR(32) NOT NULL COMMENT '触发来源类型',
-            initiated_by_id VARCHAR(32) NULL COMMENT '触发主体ID',
-            result_status VARCHAR(16) NOT NULL COMMENT '运行结果状态',
-            attempt_no INT NOT NULL DEFAULT 1 COMMENT '第几次尝试',
-            message TEXT NULL COMMENT '结果说明',
-            started_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '开始处理时间',
-            finished_at DATETIME NULL COMMENT '结束处理时间',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            INDEX idx_revision_started (revision_id, started_at),
-            INDEX idx_step_result (pipeline_step, result_status, started_at),
-            INDEX idx_subject_started (subject_type, subject_id, started_at),
-            CONSTRAINT fk_doc_process_run_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='文档处理运行记录表'
-        `);
-
-        await conn.execute(`
-          CREATE TABLE doc_ocr_results (
-            id VARCHAR(32) NOT NULL COMMENT 'OCR结果ID',
-            document_id VARCHAR(32) NOT NULL COMMENT '文档ID',
-            revision_id VARCHAR(32) NOT NULL COMMENT '文档版本ID',
-            provider VARCHAR(64) NOT NULL DEFAULT 'mineru' COMMENT 'OCR供应方标识',
-            task_id VARCHAR(128) NULL COMMENT '上游任务ID',
-            status ENUM('pending','processing','completed','failed') NOT NULL DEFAULT 'pending' COMMENT 'OCR阶段归一化状态',
-            progress INT NOT NULL DEFAULT 0 COMMENT 'OCR进度百分比',
-            main_markdown_attachment_id VARCHAR(32) NULL COMMENT '平台主markdown附件ID',
-            raw_result_attachment_id VARCHAR(32) NULL COMMENT 'OCR原始结果附件ID',
-            deliverables_manifest_attachment_id VARCHAR(32) NULL COMMENT '交付物清单附件ID',
-            middle_json_attachment_id VARCHAR(32) NULL COMMENT 'middle_json附件ID',
-            content_list_attachment_id VARCHAR(32) NULL COMMENT 'content_list附件ID',
-            content_list_v2_attachment_id VARCHAR(32) NULL COMMENT 'content_list_v2附件ID',
-            model_json_attachment_id VARCHAR(32) NULL COMMENT 'model_json附件ID',
-            image_manifest_attachment_id VARCHAR(32) NULL COMMENT '图片清单附件ID',
-            image_count INT NOT NULL DEFAULT 0 COMMENT '图片数量',
-            line_count INT NOT NULL DEFAULT 0 COMMENT '主markdown行数',
-            error_code VARCHAR(64) NULL COMMENT '错误码',
-            error_message TEXT NULL COMMENT '错误信息',
-            started_at DATETIME NULL COMMENT '开始时间',
-            completed_at DATETIME NULL COMMENT '完成时间',
-            metadata JSON NULL COMMENT '轻量追溯信息',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            INDEX idx_doc_ocr_result_document (document_id, revision_id),
-            INDEX idx_doc_ocr_result_status (status, updated_at),
-            INDEX idx_doc_ocr_result_task (provider, task_id),
-            CONSTRAINT fk_doc_ocr_result_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
-            CONSTRAINT fk_doc_ocr_result_revision FOREIGN KEY (revision_id) REFERENCES document_revisions(id) ON DELETE CASCADE,
-            CONSTRAINT fk_doc_ocr_result_main_markdown_attachment FOREIGN KEY (main_markdown_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_raw_result_attachment FOREIGN KEY (raw_result_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_deliverables_manifest_attachment FOREIGN KEY (deliverables_manifest_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_middle_json_attachment FOREIGN KEY (middle_json_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_content_list_attachment FOREIGN KEY (content_list_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_content_list_v2_attachment FOREIGN KEY (content_list_v2_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_model_json_attachment FOREIGN KEY (model_json_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL,
-            CONSTRAINT fk_doc_ocr_result_image_manifest_attachment FOREIGN KEY (image_manifest_attachment_id) REFERENCES attachments(id) ON DELETE SET NULL
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='OCR阶段结果表'
-        `);
-
-        await conn.execute(`
-          CREATE TABLE doc_ocr_images (
-            id VARCHAR(32) NOT NULL COMMENT 'OCR图片关系ID',
-            ocr_result_id VARCHAR(32) NOT NULL COMMENT 'OCR结果ID',
-            attachment_id VARCHAR(32) NOT NULL COMMENT '图片附件ID',
-            filename VARCHAR(255) NULL COMMENT '原始文件名',
-            media_type VARCHAR(100) NOT NULL COMMENT 'MIME类型',
-            sort_order INT NOT NULL DEFAULT 0 COMMENT '排序',
-            referenced_in_markdown TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否在markdown中被引用',
-            markdown_path VARCHAR(500) NULL COMMENT 'markdown中的原始引用路径',
-            line_number INT NULL COMMENT '引用所在行号',
-            start_offset INT NULL COMMENT '起始偏移',
-            end_offset INT NULL COMMENT '结束偏移',
-            alt_text VARCHAR(500) NULL COMMENT 'alt文本',
-            description TEXT NULL COMMENT '图片描述',
-            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (id),
-            INDEX idx_doc_ocr_image_result (ocr_result_id, sort_order),
-            INDEX idx_doc_ocr_image_attachment (attachment_id),
-            CONSTRAINT fk_doc_ocr_image_result FOREIGN KEY (ocr_result_id) REFERENCES doc_ocr_results(id) ON DELETE CASCADE,
-            CONSTRAINT fk_doc_ocr_image_attachment FOREIGN KEY (attachment_id) REFERENCES attachments(id) ON DELETE CASCADE
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='OCR图片关系表'
-        `);
-
-        if (await hasTable(conn, 'app_doc_bindings')) {
-          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同 :3431 处注释的理由）
-          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
-          await safeExecute(conn, `ALTER TABLE app_doc_bindings ADD CONSTRAINT fk_binding_revision FOREIGN KEY (current_revision_id) REFERENCES document_revisions(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
-        }
-
-        if (await hasTable(conn, 'doc_document_tags')) {
-          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
-          await safeExecute(conn, `ALTER TABLE doc_document_tags ADD CONSTRAINT fk_doctag_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
-        }
-
-        if (await hasTable(conn, 'doc_compare_runs')) {
-          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_base_rev FOREIGN KEY (base_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
-          await safeExecute(conn, `ALTER TABLE doc_compare_runs ADD CONSTRAINT fk_comp_runs_target_rev FOREIGN KEY (target_version_id) REFERENCES document_revisions(id) ON DELETE CASCADE`, ['Duplicate', 'already exists', 'foreign key constraint']);
-        }
-
-        if (await hasTable(conn, 'doc_compare_items')) {
-          // #1332-bg-b 必修 1：⑤ 遗留步骤的 ADD FK 显式 best-effort（同上）
-          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_base_chunk FOREIGN KEY (base_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
-          await safeExecute(conn, `ALTER TABLE doc_compare_items ADD CONSTRAINT fk_comp_items_target_chunk FOREIGN KEY (target_unit_id) REFERENCES document_chunks(id) ON DELETE SET NULL`, ['Duplicate', 'already exists', 'foreign key constraint']);
-        }
-      } finally {
-        await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
+      // 1) 两张缺表：**缺什么才补什么**——表在就一条 DDL 都不发（收敛态重复 migrate 必须零 DDL，
+      //    集成守卫 upgrade-doc-rebuild-v2.test.mjs T1 钉住；不能再无条件执行 CREATE 常量）。
+      //    DDL 仍与 create 步骤共用同一份常量（自带 IF NOT EXISTS，双重保险）。
+      if (!(await hasTable(conn, 'document_outlines'))) {
+        await conn.execute(DDL_DOCUMENT_OUTLINES);
       }
-      console.log('  ✓ Rebuilt doc platform core tables to V2 design');
+      if (!(await hasTable(conn, 'doc_process_runs'))) {
+        await conn.execute(DDL_DOC_PROCESS_RUNS);
+      }
+
+      // 2) document_chunks 补齐（本步骤不建该表：owner 是 'document_chunks table create'，
+      //    表不在就没有补齐对象，留给那个步骤）。
+      if (await hasTable(conn, 'document_chunks')) {
+        for (const col of DOC_REBUILD_CHUNK_COLUMNS) {
+          if (await hasColumn(conn, 'document_chunks', col.name)) continue;
+          await conn.execute(`ALTER TABLE document_chunks ADD COLUMN ${col.add}`);
+          console.log(`  ✓ Added document_chunks.${col.name} (legacy v1 shape → V2)`);
+        }
+
+        // content TEXT → LONGTEXT：只扩宽（不收窄方向由规格比较保证：达标就不动）。
+        // 整表重建，打行数/耗时（方案 B‴ 验收 10）。
+        if (!(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_CONTENT))) {
+          const [rows] = await conn.execute('SELECT COUNT(*) AS row_count FROM document_chunks');
+          const rowCount = Number(rows[0].row_count);
+          const t0 = Date.now();
+          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN content LONGTEXT NULL COMMENT '分块内容'");
+          console.log(`  ✓ Widened document_chunks.content to LONGTEXT (${rowCount} rows, ${Date.now() - t0}ms)`);
+        }
+
+        // chunk_type 只放宽可空，不 DROP（见 DOC_REBUILD_CHUNK_TYPE_RELAX 注释）。
+        // MODIFY 必须连带原 COMMENT（#1332 five 评审可选 6：v1 建表原文带「分段类型(两层结构)」，
+        // 不带的话放宽一次就把注释弄丢）；规格表 DOC_REBUILD_CHUNK_TYPE_RELAX 仍只核可空性，
+        // 不会因为注释差异造 pending。
+        if (await hasColumn(conn, 'document_chunks', 'chunk_type')
+          && !(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_TYPE_RELAX))) {
+          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN chunk_type ENUM('paragraph','chunk') NULL DEFAULT NULL COMMENT '分段类型(两层结构)'");
+          console.log('  ✓ Relaxed document_chunks.chunk_type to NULL (kept, not dropped; DocumentChunk.create 不带该列)');
+        }
+
+        // 3) 缺索引补索引；同名但定义不对（非唯一冒充唯一 / 列不对）先按名拆再重建。
+        for (const idx of DOC_REBUILD_CHUNK_INDEXES) {
+          if (await hasIndexDefinition(conn, 'document_chunks', idx.name, idx)) continue;
+          if (await hasIndex(conn, 'document_chunks', idx.name)) {
+            await conn.execute(`ALTER TABLE document_chunks DROP INDEX ${quoteIdentifier(idx.name)}`);
+          }
+          await conn.execute(
+            `ALTER TABLE document_chunks ADD ${idx.unique ? 'UNIQUE ' : ''}INDEX ${quoteIdentifier(idx.name)} (${idx.columns.map(quoteIdentifier).join(', ')})`
+          );
+          console.log(`  ✓ Ensured index document_chunks.${idx.name}`);
+        }
+      }
+
+      // 4) 外键：目标清单驱动，谓词/前提/孤立行判定全走公共原语（findUnsatisfiedFkTargets：
+      //    两端表列不在 ⇒ 无活可干；孤立行 ⇒ 物理上建不成，判已做过，notice 出口另走
+      //    collectFkTargetNotices）。同列错规则/错父表的外键由 ensureFkRelationship 内部
+      //    按列 DROP 再按规则 ADD，不留双外键。
+      for (const fk of await findUnsatisfiedFkTargets(conn, DOC_REBUILD_FKS)) {
+        await ensureFkRelationship(conn, fk);
+      }
+
+      console.log('  ✓ Reconciled doc platform core tables to V2 design (idempotent legacy 补齐；本步骤不 DROP、不动 FOREIGN_KEY_CHECKS)');
     },
   },
   // 38. app_tick_run 表 — Tick 运行实例表
@@ -5214,7 +5271,16 @@ export {
   safeExecute,
   hasIndex,
   hasIndexDefinition,
+  normalizeColumnType,
+  hasColumnDefinition,
   KB_CREATOR_FK,
+  DDL_DOCUMENT_OUTLINES,
+  DDL_DOC_PROCESS_RUNS,
+  DOC_REBUILD_CHUNK_COLUMNS,
+  DOC_REBUILD_CHUNK_CONTENT,
+  DOC_REBUILD_CHUNK_TYPE_RELAX,
+  DOC_REBUILD_CHUNK_INDEXES,
+  DOC_REBUILD_FKS,
   STANDARD_ANCHOR_TOOL_NAMES,
   parseToolParameters,
   WIDEN_ID_COLUMNS,

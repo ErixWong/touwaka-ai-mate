@@ -15,6 +15,12 @@ import {
   summarizeUpgradeOutcome,
   safeExecute,
   STANDARD_ANCHOR_TOOL_NAMES,
+  normalizeColumnType,
+  allFkTargetLists,
+  DOC_REBUILD_CHUNK_COLUMNS,
+  DOC_REBUILD_CHUNK_CONTENT,
+  DOC_REBUILD_CHUNK_INDEXES,
+  DOC_REBUILD_FKS,
 } from '../../scripts/upgrade-database.js';
 import { assertTestDatabase } from '../helpers/test-db-guard.mjs';
 
@@ -332,49 +338,390 @@ test('A5 standard-anchor migrate：DELETE + 12 INSERT 包在事务里，出错�
   assert.ok(events.includes('insert:st-anchor-write'), '失败的就是最后一条 INSERT');
 });
 
-// ==================== ⑤ doc platform core tables rebuild v2：ADD FK best-effort ====================
+// ==================== ⑤ doc platform core tables rebuild v2（#1332 方案 B‴）====================
 
 /**
- * ⑤ 的 migrate 专用桩（#1332-bg-b 必修 1）：模拟「子表有孤立行」——所有
- * ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY 都撞 errno 1452。9 处调用必须显式传
- * 含 'foreign key constraint' 的忽略表才能把整段 migrate 跑完不抛；把任一处显式忽略表
- * 删掉（变异注入），这里必须变红。
+ * ⑤ 的库态机桩（方案 B‴ 重写）。旧世界（FOREIGN_KEY_CHECKS=0 + 7 张 DROP + 9 处 ADD FK
+ * best-effort）已整体删除，本桩钉的是新世界：
+ *   · check = 最终对象状态（两张表/新列/content 扩宽/chunk_type 可空/索引定义/FK 列对+删除规则）；
+ *   · migrate = 幂等非破坏（V2 零破坏守卫：DROP TABLE / SET FOREIGN_KEY_CHECKS 直接拼红；
+ *     DROP FOREIGN KEY / DROP INDEX 只允许出现在「同列错规则修复」与「同名错定义重建」）；
+ *   · 孤立行/错前提 ⇒ 判已做过（不阻塞）。
+ * state 形状：{ tables:Set, columns:{表:{列:{type,nullable}}}, indexes:{表:{名:{unique,columns}}},
+ * fks:[{constraint,table,column,refTable,refColumn,deleteRule}], orphans:number }。
  */
-function makeRebuildV2StubConnection() {
+function makeDocRebuildStub(state) {
   const calls = [];
+  const destructive = []; // DROP FOREIGN KEY / DROP INDEX（允许但可见）；DROP TABLE/FK_CHECKS 直接抛
   return {
+    state,
     calls,
-    async execute(sql) {
+    destructive,
+    async execute(sql, params = []) {
       const text = String(sql).replace(/\s+/g, ' ').trim();
       calls.push(text);
-      if (/^SET FOREIGN_KEY_CHECKS/.test(text)) return [[]];
-      // hasTable：⑤ 里问到的表全在
-      if (/SELECT TABLE_NAME FROM INFORMATION_SCHEMA\.TABLES/.test(text)) return [[{ TABLE_NAME: 'x' }]];
-      // hasForeignKey：旧 FK 已被前置步骤拆掉 ⇒ 不再发 DROP FOREIGN KEY
-      if (/SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA\.TABLE_CONSTRAINTS/.test(text)) return [[]];
-      if (/^DROP TABLE IF EXISTS/.test(text)) return [[]];
-      if (/^CREATE TABLE/.test(text)) return [[]];
-      if (/ADD CONSTRAINT .*FOREIGN KEY/.test(text)) {
-        const m = text.match(/ADD CONSTRAINT (\w+)/);
-        throw new Error(`errno 1452: Cannot add or update a child row: a foreign key constraint fails (\`db\`, CONSTRAINT \`${m ? m[1] : 'fk'}\` FOREIGN KEY ...)`);
+      // V2 零破坏守卫（硬）：⑤ 不得再碰 DROP TABLE / FOREIGN_KEY_CHECKS。
+      if (/^SET FOREIGN_KEY_CHECKS/.test(text)) throw new Error(`B‴ 零破坏守卫：⑤ 不得动 FOREIGN_KEY_CHECKS：${text}`);
+      if (/^DROP TABLE/.test(text)) throw new Error(`B‴ 零破坏守卫：⑤ 不得 DROP TABLE：${text}`);
+      // 信息塔查询（参数化）
+      if (/SELECT TABLE_NAME FROM INFORMATION_SCHEMA\.TABLES/.test(text)) {
+        return state.tables.has(params[1]) ? [[{ TABLE_NAME: params[1] }]] : [[]];
+      }
+      if (/SELECT COLUMN_NAME FROM INFORMATION_SCHEMA\.COLUMNS/.test(text)) {
+        const col = (state.columns[params[1]] ?? {})[params[2]];
+        return col ? [[{ COLUMN_NAME: params[2] }]] : [[]];
+      }
+      if (/SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM INFORMATION_SCHEMA\.COLUMNS/.test(text)) {
+        const col = (state.columns[params[1]] ?? {})[params[2]];
+        return col ? [[{ COLUMN_TYPE: col.type, IS_NULLABLE: col.nullable ? 'YES' : 'NO', COLUMN_DEFAULT: null }]] : [[]];
+      }
+      if (/SELECT INDEX_NAME FROM INFORMATION_SCHEMA\.STATISTICS/.test(text)) {
+        return (state.indexes[params[1]] ?? {})[params[2]] ? [[{ INDEX_NAME: params[2] }]] : [[]];
+      }
+      if (/SELECT NON_UNIQUE, COLUMN_NAME FROM INFORMATION_SCHEMA\.STATISTICS/.test(text)) {
+        const def = (state.indexes[params[1]] ?? {})[params[2]];
+        if (!def) return [[]];
+        return [def.columns.map((column, i) => ({ NON_UNIQUE: def.unique ? 0 : 1, COLUMN_NAME: column, SEQ_IN_INDEX: i + 1 }))];
+      }
+      // fkRelationshipPresent（核列对 + DELETE_RULE）
+      if (/JOIN INFORMATION_SCHEMA\.REFERENTIAL_CONSTRAINTS/.test(text)) {
+        const [, table, column, refTable, refColumn, deleteRule] = params;
+        const hit = state.fks.some((fk) => fk.table === table && fk.column === column
+          && fk.refTable === refTable && fk.refColumn === refColumn && fk.deleteRule === deleteRule);
+        return hit ? [[{ 1: 1 }]] : [[]];
+      }
+      // getForeignKeyNamesForColumn（ensureFkRelationship 拆同列旧 FK 前的问题）
+      if (/SELECT DISTINCT CONSTRAINT_NAME/.test(text)) {
+        const [, table, column] = params;
+        return [state.fks.filter((fk) => fk.table === table && fk.column === column).map((fk) => ({ CONSTRAINT_NAME: fk.constraint }))];
+      }
+      if (/AS orphan_count/.test(text)) return [[{ orphan_count: state.orphans ?? 0 }]];
+      if (/AS row_count FROM document_chunks/.test(text)) return [[{ row_count: 256 }]];
+      // DDL 变更（字符串内插，无参数）
+      const create = text.match(/^CREATE TABLE IF NOT EXISTS (\w+) \(/);
+      if (create) {
+        state.tables.add(create[1]);
+        state.columns[create[1]] ??= {
+          id: { type: 'varchar(32)', nullable: false },
+          revision_id: { type: 'varchar(32)', nullable: false },
+        };
+        return [[]];
+      }
+      const addCol = text.match(/^ALTER TABLE document_chunks ADD COLUMN (\w+) ([A-Za-z]+(?:\(\d+\))?) (NULL|NOT NULL)/);
+      if (addCol) {
+        state.columns.document_chunks[addCol[1]] = { type: addCol[2].toLowerCase(), nullable: addCol[3] === 'NULL' };
+        return [[]];
+      }
+      if (/^ALTER TABLE document_chunks MODIFY COLUMN content LONGTEXT/.test(text)) {
+        state.columns.document_chunks.content = { type: 'longtext', nullable: true };
+        return [[]];
+      }
+      if (/^ALTER TABLE document_chunks MODIFY COLUMN chunk_type/.test(text)) {
+        state.columns.document_chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: true };
+        return [[]];
+      }
+      const dropIdx = text.match(/^ALTER TABLE document_chunks DROP INDEX `(\w+)`/);
+      if (dropIdx) {
+        destructive.push(text);
+        delete (state.indexes.document_chunks ?? {})[dropIdx[1]];
+        return [[]];
+      }
+      const addIdx = text.match(/^ALTER TABLE document_chunks ADD (UNIQUE )?INDEX `(\w+)` \(([^)]+)\)/);
+      if (addIdx) {
+        (state.indexes.document_chunks ??= {})[addIdx[2]] = {
+          unique: Boolean(addIdx[1]),
+          columns: addIdx[3].split(', ').map((c) => c.replaceAll('`', '')),
+        };
+        return [[]];
+      }
+      if (/ALTER TABLE `(\w+)` DROP FOREIGN KEY `(\w+)`/.test(text)) {
+        const [, table, name] = text.match(/ALTER TABLE `(\w+)` DROP FOREIGN KEY `(\w+)`/);
+        destructive.push(text);
+        state.fks = state.fks.filter((fk) => !(fk.table === table && fk.constraint === name));
+        return [[]];
+      }
+      const addFk = text.match(/ALTER TABLE `(\w+)` ADD CONSTRAINT `(\w+)` FOREIGN KEY \(`(\w+)`\) REFERENCES `(\w+)` \(`(\w+)`\) ON DELETE ([A-Z ]+?) ON UPDATE ([A-Z ]+)$/);
+      if (addFk) {
+        state.fks.push({
+          constraint: addFk[2], table: addFk[1], column: addFk[3],
+          refTable: addFk[4], refColumn: addFk[5], deleteRule: addFk[6],
+        });
+        return [[]];
       }
       throw new Error(`未预期的 SQL: ${text.slice(0, 120)}`);
     },
   };
 }
 
-test('⑤ rebuild v2 migrate：9 处 ADD FK 全撞孤立行 1452 也必须被显式忽略表吞掉（best-effort 不抛）', async () => {
-  const conn = makeRebuildV2StubConnection();
+/** 齐备态（v2 收敛库）的桩状态：⑤ 的 check 必须 true。 */
+function docRebuildConvergedState() {
+  const col = (type, nullable) => ({ type, nullable });
+  return {
+    tables: new Set(['documents', 'document_collections', 'document_revisions', 'document_chunks',
+      'doc_document_tags', 'doc_tags', 'doc_compare_runs', 'doc_compare_items', 'app_doc_bindings',
+      'document_outlines', 'doc_process_runs']),
+    columns: {
+      documents: { id: col('varchar(32)', false) },
+      document_collections: { id: col('varchar(32)', false) },
+      document_revisions: { id: col('varchar(32)', false) },
+      doc_tags: { id: col('varchar(32)', false) },
+      document_outlines: { id: col('varchar(32)', false) },
+      doc_process_runs: { id: col('varchar(32)', false) },
+      document_chunks: {
+        id: col('varchar(32)', false),
+        revision_id: col('varchar(32)', false),
+        outline_id: col('varchar(32)', true),
+        title: col('varchar(500)', true),
+        content: col('longtext', true),
+        seq: col('int', false),
+        from_line: col('int', true),
+        to_line: col('int', true),
+        text_hash: col('varchar(128)', true),
+        byte_count: col('int', true),
+        token_count: col('int', true),
+        embedding_status: col("enum('pending','processing','ready','error')", false),
+        embedding_model_id: col('varchar(32)', true),
+      },
+      doc_document_tags: { document_id: col('varchar(32)', false), tag_id: col('varchar(32)', false) },
+      doc_compare_runs: {
+        document_id: col('varchar(32)', false),
+        base_version_id: col('varchar(32)', false),
+        target_version_id: col('varchar(32)', false),
+      },
+      doc_compare_items: { base_unit_id: col('varchar(32)', true), target_unit_id: col('varchar(32)', true) },
+      app_doc_bindings: { document_id: col('varchar(32)', false), current_revision_id: col('varchar(32)', true) },
+    },
+    indexes: {
+      document_chunks: {
+        uk_revision_seq: { unique: true, columns: ['revision_id', 'seq'] },
+        idx_chunk_revision: { unique: false, columns: ['revision_id'] },
+        idx_chunk_emb_status: { unique: false, columns: ['embedding_status'] },
+        idx_chunk_outline: { unique: false, columns: ['outline_id'] },
+      },
+    },
+    fks: DOC_REBUILD_FKS.map((fk) => ({ constraint: fk.name, ...fk })),
+    orphans: 0,
+  };
+}
+
+/**
+ * 旧 ⑤ 崩在「前置 DROP 7 条 legacy FK 之后」+ document_chunks 仍是 v1 的半途库（方案 B‴
+ * 验收 V3 的现场）：两张新表没落地、chunks 缺 5 列/content 还是 TEXT/chunk_type NOT NULL
+ * 带 metadata/缺 idx_chunk_outline，除 fk_chunk_revision 外的 9 条目标 FK 全没。
+ */
+function docRebuildLegacyV1State() {
+  const state = docRebuildConvergedState();
+  state.tables.delete('document_outlines');
+  state.tables.delete('doc_process_runs');
+  const chunks = state.columns.document_chunks;
+  for (const name of ['outline_id', 'from_line', 'to_line', 'text_hash', 'byte_count']) delete chunks[name];
+  chunks.content = { type: 'text', nullable: true };
+  chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: false };
+  chunks.metadata = { type: 'json', nullable: true };
+  delete state.indexes.document_chunks.idx_chunk_outline;
+  state.fks = state.fks.filter((fk) => fk.constraint === 'fk_chunk_revision');
+  return state;
+}
+
+test('⑤ B‴ check 桩极性：齐备⇒true；缺表/缺列/content 未扩宽/chunk_type 不可空/同名索引定义不对/缺 FK⇒false；缺表 vacuous、孤立行挡住⇒true', async () => {
+  // 齐备态
+  assert.equal(await STEP_REBUILD_V2.check(makeDocRebuildStub(docRebuildConvergedState())), true);
+
+  const mutate = (fn) => { const s = docRebuildConvergedState(); fn(s); return makeDocRebuildStub(s); };
+  // 两张表缺一 ⇒ pending
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => s.tables.delete('document_outlines'))), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => s.tables.delete('doc_process_runs'))), false);
+  // v1 的 5 列缺一 / 类型不对 / content 还是 TEXT / chunk_type NOT NULL 残留 ⇒ pending
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { delete s.columns.document_chunks.outline_id; })), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.columns.document_chunks.from_line.nullable = false; })), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.columns.document_chunks.content.type = 'text'; })), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.columns.document_chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: false }; })), false);
+  // chunk_type 保留但已可空 ⇒ 不算未完成（不 DROP 只放宽的约定）
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.columns.document_chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: true }; })), true);
+  // 同名非唯一的 uk_revision_seq ⇒ pending（列序不对同理）
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.indexes.document_chunks.uk_revision_seq = { unique: false, columns: ['revision_id', 'seq'] }; })), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.indexes.document_chunks.idx_chunk_outline.columns = ['text_hash']; })), false);
+  // 缺 idx_chunk_outline（v1 库形状）⇒ pending
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { delete s.indexes.document_chunks.idx_chunk_outline; })), false);
+  // 同列错规则的外键：CASCADE 冒充 SET NULL ⇒ pending（fkRelationshipPresent 核 DELETE_RULE）
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => {
+    s.fks = s.fks.map((fk) => (fk.constraint === 'fk_chunk_outline' ? { ...fk, deleteRule: 'CASCADE' } : fk));
+  })), false);
+  // 缺 FK（数据可满足）⇒ pending；同一条被孤立行挡住 ⇒ 判已做过（不阻塞，notice 出口另有守卫）
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => { s.fks = s.fks.filter((fk) => fk.constraint !== 'fk_binding_revision'); })), false);
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => {
+    s.fks = s.fks.filter((fk) => fk.constraint !== 'fk_chunk_outline');
+    s.orphans = 1;
+  })), true);
+  // document_chunks 本身不在 ⇒ vacuous true（owner 是 create 步骤，⑤ 不建该表）
+  assert.equal(await STEP_REBUILD_V2.check(mutate((s) => {
+    s.tables.delete('document_chunks');
+    s.fks = s.fks.filter((fk) => fk.table !== 'document_chunks' && fk.refTable !== 'document_chunks');
+  })), true);
+});
+
+test('⑤ B‴ migrate 桩：v1 legacy 形状一次收敛；全程零 DROP / 零 FOREIGN_KEY_CHECKS；再跑幂等（V3+V2+V4）', async () => {
+  const conn = makeDocRebuildStub(docRebuildLegacyV1State());
   const originalLog = console.log;
   console.log = () => {};
   try {
+    assert.equal(await STEP_REBUILD_V2.check(conn), false, 'v1 半途态必须判 pending');
     await STEP_REBUILD_V2.migrate(conn);
+    assert.equal(await STEP_REBUILD_V2.check(conn), true, '一次 migrate 后必须收敛');
+    assert.deepEqual(conn.destructive, [], 'legacy 收敛路径不得出现任何 DROP FOREIGN KEY / DROP INDEX');
+
+    const ddl = conn.calls.filter((c) => !/^SELECT/.test(c));
+    assert.ok(conn.calls.some((c) => /^CREATE TABLE IF NOT EXISTS document_outlines \(/.test(c)), '缺的两张表必须用同一份常量补（CREATE TABLE IF NOT EXISTS）');
+    assert.ok(conn.calls.some((c) => /^CREATE TABLE IF NOT EXISTS doc_process_runs \(/.test(c)));
+    for (const col of DOC_REBUILD_CHUNK_COLUMNS) {
+      assert.ok(ddl.includes(`ALTER TABLE document_chunks ADD COLUMN ${col.add}`), `补列语句缺失：${col.name}`);
+    }
+    assert.ok(ddl.some((c) => /MODIFY COLUMN content LONGTEXT NULL/.test(c)), `content 必须扩宽为 LONGTEXT（目标 ${DOC_REBUILD_CHUNK_CONTENT.type}）`);
+    assert.ok(ddl.some((c) => /MODIFY COLUMN chunk_type ENUM\('paragraph','chunk'\) NULL DEFAULT NULL/.test(c)), 'chunk_type 必须放宽可空（且不 DROP）');
+    assert.ok(!ddl.some((c) => /DROP COLUMN/.test(c)), 'chunk_type/metadata 不 DROP');
+    assert.ok(ddl.some((c) => /ADD INDEX `idx_chunk_outline` \(`outline_id`\)/.test(c)), '缺的 idx_chunk_outline 必须补');
+    for (const idx of DOC_REBUILD_CHUNK_INDEXES) {
+      assert.ok(conn.state.indexes.document_chunks[idx.name], `收敛后索引必须齐备：${idx.name}`);
+    }
+    const adds = ddl.filter((c) => /ADD CONSTRAINT/.test(c));
+    assert.deepEqual(
+      adds.map((c) => c.match(/ADD CONSTRAINT `(\w+)`/)[1]).sort(),
+      DOC_REBUILD_FKS.map((fk) => fk.name).filter((n) => n !== 'fk_chunk_revision').sort(),
+      '除已在的 fk_chunk_revision 外，10 条目标 FK 必须补齐剩下 9 条（V3：7 条 legacy FK 全回来）',
+    );
+    // 写入路径回归的桩面证明：chunk_type 保留且可空（真库回归在演练库/并行新测试里）
+    assert.equal(conn.state.columns.document_chunks.chunk_type.nullable, true);
+    assert.ok(conn.state.columns.document_chunks.metadata, 'metadata 保留不动');
+
+    // V4 幂等：收敛后再跑一次 ⇒ 只剩 CREATE TABLE IF NOT EXISTS 空跑，零结构变更语句
+    conn.calls.length = 0;
+    await STEP_REBUILD_V2.migrate(conn);
+    const ddl2 = conn.calls.filter((c) => !/^SELECT/.test(c));
+    assert.deepEqual(ddl2.filter((c) => !/^CREATE TABLE IF NOT EXISTS/.test(c)), [], `二次 migrate 不得再发结构变更：${ddl2.join(' | ')}`);
+    assert.equal(await STEP_REBUILD_V2.check(conn), true);
   } finally {
     console.log = originalLog;
   }
-  const fkAdds = conn.calls.filter((c) => /ADD CONSTRAINT .*FOREIGN KEY/.test(c));
-  assert.equal(fkAdds.length, 9, `⑤ 必须发 9 条 ADD FK，实际 ${fkAdds.length} 条`);
-  assert.ok(conn.calls.some((c) => /^SET FOREIGN_KEY_CHECKS = 1/.test(c)), 'finally 必须恢复 FOREIGN_KEY_CHECKS = 1');
+});
+
+test('⑤ B‴ 同列错规则 FK：按列 DROP 再按目标规则 ADD，不留双外键（验收 4）', async () => {
+  const state = docRebuildConvergedState();
+  state.fks = state.fks.map((fk) => (fk.constraint === 'fk_chunk_outline' ? { ...fk, deleteRule: 'CASCADE' } : fk));
+  const conn = makeDocRebuildStub(state);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await STEP_REBUILD_V2.check(conn), false, 'CASCADE 冒充 SET NULL 必须判 pending');
+    await STEP_REBUILD_V2.migrate(conn);
+    assert.deepEqual(conn.destructive.length, 1, `只能拆掉错规则那一条：${conn.destructive.join(' | ')}`);
+    assert.match(conn.destructive[0], /DROP FOREIGN KEY `fk_chunk_outline`/);
+    const outlineFks = conn.state.fks.filter((fk) => fk.table === 'document_chunks' && fk.column === 'outline_id');
+    assert.equal(outlineFks.length, 1, 'outline_id 上必须恰好一条外键（不留双外键）');
+    assert.equal(outlineFks[0].deleteRule, 'SET NULL', '留下的那条必须按目标规则');
+    assert.equal(await STEP_REBUILD_V2.check(conn), true);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test('⑤ B‴ 故障注入：建表/补列/改类型/改可空/建索引/加 FK 各边界首次失败⇒记 failed，重跑自愈且 check true（验收 3）', async () => {
+  const boundaries = [
+    /^CREATE TABLE IF NOT EXISTS document_outlines \(/,
+    /^ALTER TABLE document_chunks ADD COLUMN outline_id/,
+    /^ALTER TABLE document_chunks MODIFY COLUMN content/,
+    /^ALTER TABLE document_chunks MODIFY COLUMN chunk_type/,
+    /^ALTER TABLE document_chunks ADD INDEX `idx_chunk_outline`/,
+    /ADD CONSTRAINT `fk_binding_revision`/,
+  ];
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    for (const boundary of boundaries) {
+      const inner = makeDocRebuildStub(docRebuildLegacyV1State());
+      let fired = false;
+      const conn = {
+        state: inner.state,
+        async execute(sql, params) {
+          const text = String(sql).replace(/\s+/g, ' ').trim();
+          if (!fired && boundary.test(text)) {
+            fired = true;
+            throw new Error(`注入失败 @ ${text.slice(0, 60)}`);
+          }
+          return inner.execute(sql, params);
+        },
+      };
+      // 手动编排两轮（不走 runMigrationSteps：它的失败归类另有 C 组用例钉），语义等价：
+      // check=false（待做）→ migrate 抱错 ⇒ 本轮 failed；下一轮从半途态重新 check ⇒ 自愈。
+      const round = async () => {
+        if (await STEP_REBUILD_V2.check(conn)) return { applied: true, done: true }; // 已收敛 ⇒ 本轮无活（skipped 语义）
+        try {
+          await STEP_REBUILD_V2.migrate(conn);
+        } catch {
+          return { applied: false, done: await STEP_REBUILD_V2.check(conn) };
+        }
+        return { applied: true, done: await STEP_REBUILD_V2.check(conn) };
+      };
+      const r1 = await round();
+      assert.equal(r1.applied, false, `${boundary.source}：首轮 migrate 必须抱错（不能被吞）`);
+      assert.equal(r1.done, false, `${boundary.source}：半途态 check 仍须 pending`);
+      const r2 = await round();
+      assert.equal(r2.applied, true);
+      assert.equal(r2.done, true, `${boundary.source}：重跑后必须收敛（半途态自愈）`);
+      assert.ok(fired, `注入点未被触发：${boundary.source}`);
+    }
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test('⑤ B‴ 静态守卫：check/migrate 共用规格常量，旧机制归零，单一 DDL 来源，notice 清单已注册', async () => {
+  const checkSrc = STEP_REBUILD_V2.check.toString();
+  const migrateSrc = STEP_REBUILD_V2.migrate.toString();
+  assert.match(checkSrc, /findUnsatisfiedFkTargets/, 'check 必须走目标清单共用谓词');
+  assert.ok(checkSrc.includes('DOC_REBUILD_FKS'), 'check 必须引用 DOC_REBUILD_FKS');
+  assert.match(checkSrc, /hasColumnDefinition/);
+  assert.match(checkSrc, /hasIndexDefinition/);
+  for (const banned of [/DROP TABLE/, /SET FOREIGN_KEY_CHECKS/, /safeExecute/, /dropForeignKeyIfExists/, /fkRelationshipPresent\(/]) {
+    assert.ok(!banned.test(migrateSrc), `⑤ migrate 不得再出现旧机制：${banned}`);
+    assert.ok(!banned.test(checkSrc), `⑤ check 不得自写 FK 判定：${banned}`);
+  }
+  assert.ok(migrateSrc.includes('DOC_REBUILD_FKS') && migrateSrc.includes('ensureFkRelationship'), 'migrate 必须走同一份目标清单 + 公共补齐原语');
+
+  // 单一 DDL 来源：两张表在 create 步骤与 ⑤ 引用同一份常量
+  const outlinesCreate = findStep('document_outlines table create').migrate.toString();
+  const runsCreate = findStep('doc_process_runs table create').migrate.toString();
+  assert.ok(outlinesCreate.includes('DDL_DOCUMENT_OUTLINES') && migrateSrc.includes('DDL_DOCUMENT_OUTLINES'), 'document_outlines DDL 必须单一来源');
+  assert.ok(runsCreate.includes('DDL_DOC_PROCESS_RUNS') && migrateSrc.includes('DDL_DOC_PROCESS_RUNS'), 'doc_process_runs DDL 必须单一来源');
+
+  // 规格片段与 document_chunks 建表原文逐字对齐（防双份 DDL 漂移）
+  const chunksCreate = findStep('document_chunks table create').migrate.toString();
+  for (const col of DOC_REBUILD_CHUNK_COLUMNS) {
+    assert.ok(chunksCreate.includes(col.add), `⑤ 补列规格与建表原文漂移：${col.add}`);
+  }
+  assert.ok(chunksCreate.includes(`content ${'LONGTEXT NULL'}`), 'content 目标形状与建表原文漂移');
+  assert.ok(chunksCreate.includes('INDEX idx_chunk_outline (outline_id)'), '⑤ 目标索引与建表原文漂移');
+  assert.ok(chunksCreate.includes('CONSTRAINT fk_chunk_outline FOREIGN KEY (outline_id) REFERENCES document_outlines(id) ON DELETE SET NULL'), '⑤ 目标 FK 与建表原文漂移');
+  // app_doc_bindings 的 create DDL 必须自带 fk_binding_revision（新装库不再依赖 ⑤）
+  assert.ok(
+    findStep('app_doc_bindings table create').migrate.toString().includes('CONSTRAINT fk_binding_revision FOREIGN KEY (current_revision_id) REFERENCES document_revisions(id) ON DELETE SET NULL'),
+    'app_doc_bindings 建表步骤必须自带 fk_binding_revision',
+  );
+  // 目标 FK 全部注册进 notice 出口清单（孤立行态可见）
+  const registered = new Set(allFkTargetLists().map((fk) => `${fk.name}|${fk.table}|${fk.column}`));
+  for (const fk of DOC_REBUILD_FKS) {
+    assert.ok(registered.has(`${fk.name}|${fk.table}|${fk.column}`), `${fk.name} 未注册进 allFkTargetLists()`);
+  }
+  // 列比较 helper 归一化（第 4 条）：小写 + 去整数显示宽度，不动 decimal 精度/enum 字面
+  assert.equal(normalizeColumnType('INT(11)'), 'int');
+  assert.equal(normalizeColumnType('varchar(32)'), 'varchar(32)');
+  assert.equal(normalizeColumnType('  LONGTEXT '), 'longtext');
+  assert.equal(normalizeColumnType('decimal(10,2)'), 'decimal(10,2)');
+  assert.equal(normalizeColumnType("ENUM('paragraph','chunk')"), "enum('paragraph','chunk')");
+  // 公共原语升级已发生（第 3 条）：不另写一份「FK 对不对」
+  const { fkRelationshipPresent } = await import('../../scripts/upgrade-database.js');
+  const fkSrc = fkRelationshipPresent.toString();
+  assert.match(fkSrc, /REFERENTIAL_CONSTRAINTS/);
+  assert.match(fkSrc, /DELETE_RULE/);
 });
 
 // ==================== B safeExecute 默认忽略表 ====================
