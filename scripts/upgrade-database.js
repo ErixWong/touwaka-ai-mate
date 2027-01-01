@@ -156,6 +156,29 @@ async function hasIndex(connection, tableName, indexName) {
 }
 
 /**
+ * 核实索引**定义**（#1332-bg-b 必修 2）：同名不等于约束落实。
+ *
+ * hasIndex 只查索引名 ⇒ 同名但非唯一、或列不对的索引会被误判「已做过」，
+ * 唯一约束就此永不落实。这里把 INFORMATION_SCHEMA.STATISTICS 的 NON_UNIQUE
+ * 与按 SEQ_IN_INDEX 排序的 COLUMN_NAME 列表同 { unique, columns } 逐项精确比对：
+ * unique 为 true 要求 NON_UNIQUE = 0，unique 为 false 要求 NON_UNIQUE = 1；
+ * columns 按顺序逐项相等。签名不变的老 hasIndex 继续留给其余调用点。
+ */
+async function hasIndexDefinition(connection, tableName, indexName, { unique, columns }) {
+  const [rows] = await connection.execute(
+    `SELECT NON_UNIQUE, COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ?
+     ORDER BY SEQ_IN_INDEX`,
+    [DB_CONFIG.database, tableName, indexName]
+  );
+  if (rows.length === 0) return false;
+  // NON_UNIQUE 是「非唯一」标志：NON_UNIQUE=0 ⇔ 唯一索引；它与期望的 unique 标志相等才是定义不符。
+  if (Boolean(rows[0].NON_UNIQUE) === Boolean(unique)) return false;
+  if (rows.length !== columns.length) return false;
+  return rows.every((row, i) => String(row.COLUMN_NAME) === String(columns[i]));
+}
+
+/**
  * 安全执行 SQL（只忽略「重复 / 已存在」这一类幂等噪声）。
  *
  * #1332-bg B：默认忽略表**不含** `'foreign key constraint'`。那个子串会把真实失败一起吞掉
@@ -716,7 +739,8 @@ const MIGRATIONS = [
     // 回填没做」的半途态判成已做过，此后再也不会重试。
     check: async (conn) => {
       if (!(await hasColumn(conn, 'skills', 'mark'))) return false;
-      if (!(await hasIndex(conn, 'skills', 'idx_mark'))) return false;
+      // #1332-bg-b 必修 2：核实索引定义（唯一 + 列序 ['mark']），同名非唯一索引不算做过
+      if (!(await hasIndexDefinition(conn, 'skills', 'idx_mark', { unique: true, columns: ['mark'] }))) return false;
       const [nullRows] = await conn.execute(
         'SELECT COUNT(*) AS pending_count FROM skills WHERE mark IS NULL'
       );
@@ -735,7 +759,13 @@ const MIGRATIONS = [
       }
 
       // 2. 添加唯一索引（真错照抛，不进 safeExecute 的吞错路径）
-      if (!(await hasIndex(conn, 'skills', 'idx_mark'))) {
+      // #1332-bg-b 必修 2：改用 hasIndexDefinition；同名非唯一索引存在时 ADD UNIQUE 会撞
+      // errno 1061 Duplicate key name ⇒ 先 DROP 错定义索引再 ADD，半途态才能收敛。
+      if (!(await hasIndexDefinition(conn, 'skills', 'idx_mark', { unique: true, columns: ['mark'] }))) {
+        if (await hasIndex(conn, 'skills', 'idx_mark')) {
+          await conn.execute('ALTER TABLE skills DROP INDEX idx_mark');
+          console.log('  ✓ Dropped wrongly-defined idx_mark index (unique constraint not enforced)');
+        }
         await conn.execute(`
           ALTER TABLE skills
           ADD UNIQUE INDEX idx_mark (mark)
@@ -795,8 +825,9 @@ const MIGRATIONS = [
     check: async (conn) => {
       if (!(await hasColumn(conn, 'knowledge_bases', 'visibility'))) return false;
       if (!(await hasColumn(conn, 'knowledge_bases', 'creator_id'))) return false;
-      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_visibility'))) return false;
-      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_creator'))) return false;
+      // #1332-bg-b 必修 2：两索引都核实定义（非唯一 + 列），同名错定义不算做过
+      if (!(await hasIndexDefinition(conn, 'knowledge_bases', 'idx_kb_visibility', { unique: false, columns: ['visibility'] }))) return false;
+      if (!(await hasIndexDefinition(conn, 'knowledge_bases', 'idx_kb_creator', { unique: false, columns: ['creator_id'] }))) return false;
       const [backfill] = await conn.execute(
         `SELECT COUNT(*) AS pending_count FROM knowledge_bases WHERE creator_id = ''`
       );
@@ -842,14 +873,30 @@ const MIGRATIONS = [
       console.log('  ✓ Updated owner_id column comment');
 
       // 4. 添加索引（真错照抛，不进 safeExecute 的吞错路径）
-      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_visibility'))) {
+      // #1332-bg-b 必修 2：改用 hasIndexDefinition；同名错定义索引会撞 errno 1061
+      // Duplicate key name ⇒ 先 DROP 再建。
+      if (!(await hasIndexDefinition(conn, 'knowledge_bases', 'idx_kb_visibility', { unique: false, columns: ['visibility'] }))) {
+        if (await hasIndex(conn, 'knowledge_bases', 'idx_kb_visibility')) {
+          await conn.execute('ALTER TABLE knowledge_bases DROP INDEX idx_kb_visibility');
+          console.log('  ✓ Dropped wrongly-defined idx_kb_visibility index');
+        }
         await conn.execute(`
         CREATE INDEX idx_kb_visibility ON knowledge_bases(visibility)
       `);
         console.log('  ✓ Added idx_kb_visibility index');
       }
 
-      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_creator'))) {
+      if (!(await hasIndexDefinition(conn, 'knowledge_bases', 'idx_kb_creator', { unique: false, columns: ['creator_id'] }))) {
+        if (await hasIndex(conn, 'knowledge_bases', 'idx_kb_creator')) {
+          // idx_kb_creator 可能被 fk_kb_creator 占用（DROP INDEX 撞 errno 1553）⇒ 先拆 FK
+          // 再拆索引；FK 由下面第 6 步补回。
+          if (await hasForeignKey(conn, 'knowledge_bases', 'fk_kb_creator')) {
+            await conn.execute('ALTER TABLE knowledge_bases DROP FOREIGN KEY fk_kb_creator');
+            console.log('  ✓ Dropped fk_kb_creator (will be re-added after fixing idx_kb_creator)');
+          }
+          await conn.execute('ALTER TABLE knowledge_bases DROP INDEX idx_kb_creator');
+          console.log('  ✓ Dropped wrongly-defined idx_kb_creator index');
+        }
         await conn.execute(`
         CREATE INDEX idx_kb_creator ON knowledge_bases(creator_id)
       `);
@@ -1647,7 +1694,8 @@ const MIGRATIONS = [
       // 「改名成功但索引没加」与「_status 还挂着」这类半途态判成已做过。
       if (statusRows.length === 0) return false;
       if (await hasColumn(conn, 'mini_app_rows', '_status')) return false;
-      return await hasIndex(conn, 'mini_app_rows', 'idx_app_status');
+      // #1332-bg-b 必修 2：核实索引定义（非唯一 + 列序 ['app_id','status']），同名单列索引不算做过
+      return await hasIndexDefinition(conn, 'mini_app_rows', 'idx_app_status', { unique: false, columns: ['app_id', 'status'] });
     },
     migrate: async (conn) => {
       // 检查当前字段状态
@@ -1689,8 +1737,14 @@ const MIGRATIONS = [
       }
 
       // 添加索引（如果不存在）；真错照抛，不进 safeExecute 的吞错路径
-      if (!(await hasIndex(conn, 'mini_app_rows', 'idx_app_status'))) {
-        await conn.execute(`ALTER TABLE mini_app_rows ADD INDEX IF NOT EXISTS idx_app_status (app_id, status)`);
+      // #1332-bg-b 必修 2：`ADD INDEX IF NOT EXISTS` 同名就短路，同名错定义（如单列 app_id）
+      // 永远修不成 (app_id, status) ⇒ 改用 hasIndexDefinition 判定，先 DROP 错定义索引再 ADD。
+      if (!(await hasIndexDefinition(conn, 'mini_app_rows', 'idx_app_status', { unique: false, columns: ['app_id', 'status'] }))) {
+        if (await hasIndex(conn, 'mini_app_rows', 'idx_app_status')) {
+          await conn.execute('ALTER TABLE mini_app_rows DROP INDEX idx_app_status');
+          console.log('  ✓ Dropped wrongly-defined idx_app_status index');
+        }
+        await conn.execute(`ALTER TABLE mini_app_rows ADD INDEX idx_app_status (app_id, status)`);
         console.log('  ✓ Added idx_app_status index');
       }
     }
@@ -5158,6 +5212,8 @@ export {
   needsUpgrade,
   MIGRATIONS,
   safeExecute,
+  hasIndex,
+  hasIndexDefinition,
   KB_CREATOR_FK,
   STANDARD_ANCHOR_TOOL_NAMES,
   parseToolParameters,
