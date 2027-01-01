@@ -505,9 +505,12 @@ const DOC_REBUILD_CHUNK_INDEXES = Object.freeze([
 ]);
 
 /**
- * ⑤ 的外键目标：2 条 document_chunks 自身的 FK + 7 条 legacy FK（旧 ⑤ 先 DROP 后建、各 create
- * 步骤的 check 只看 hasTable，是**只有这里会修**的那批）+ `fk_binding_revision`（旧 ⑤ 独家维护，
- * B‴ 起也进 app_doc_bindings 的 create DDL，但仓外半崩溃库仍缺它，故照旧补齐）。
+ * ⑤ 的外键目标，共 **10 条 = 7 条 legacy FK**（旧 ⑤ 先 DROP 后建、各 create 步骤的 check
+ * 只看 hasTable，是**只有这里会修**的那批）**+ `fk_binding_revision`**（旧 ⑤ 独家维护，B‴ 起
+ * 也进 app_doc_bindings 的 create DDL，但仓外半崩溃库仍缺它，故照旧补齐）**+ `fk_chunk_revision`
+ * + `fk_chunk_outline`**（document_chunks 自身 2 条）——比方案 §2 清单的 8 条多出 chunks 自身
+ * 这 2 条：create 步骤 DDL 内联只在「表由 create 新建」时带上它们，仓外 v1 库的存量 chunks
+ * 表只能在这里补齐。
  * 判定一律按「列对 + 删除规则」（fkRelationshipPresent），不按约束名；已注册进 allFkTargetLists()
  * 使孤立行态能从 collectFkTargetNotices 出口看见（#1332 可见性约定）。
  */
@@ -2461,6 +2464,9 @@ const MIGRATIONS = [
   },
 
   // 30. document_revisions 复合外键 → documents.current_revision_id
+  // 本步骤是 `fk_document_current_revision` 的**唯一 owner**（#1332 five 评审可选 7）：旧版 ⑤ 里
+  // 还有一条同名的 safeExecute best-effort 兑底，B‴ 已删——这里失败/漏建再没有第二处会补，
+  // 只能由本步骤的 check 在每轮升级里以 pending 暴露。
   {
     name: 'documents current_revision_id fk to document_revisions',
     check: async (conn) => {
@@ -3678,9 +3684,12 @@ const MIGRATIONS = [
         }
 
         // chunk_type 只放宽可空，不 DROP（见 DOC_REBUILD_CHUNK_TYPE_RELAX 注释）。
+        // MODIFY 必须连带原 COMMENT（#1332 five 评审可选 6：v1 建表原文带「分段类型(两层结构)」，
+        // 不带的话放宽一次就把注释弄丢）；规格表 DOC_REBUILD_CHUNK_TYPE_RELAX 仍只核可空性，
+        // 不会因为注释差异造 pending。
         if (await hasColumn(conn, 'document_chunks', 'chunk_type')
           && !(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_TYPE_RELAX))) {
-          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN chunk_type ENUM('paragraph','chunk') NULL DEFAULT NULL");
+          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN chunk_type ENUM('paragraph','chunk') NULL DEFAULT NULL COMMENT '分段类型(两层结构)'");
           console.log('  ✓ Relaxed document_chunks.chunk_type to NULL (kept, not dropped; DocumentChunk.create 不带该列)');
         }
 
