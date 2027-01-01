@@ -39,6 +39,16 @@ const STEP_A2 = findStep('knowledge_bases.visibility and creator_id columns add'
 const STEP_A3 = findStep('mcp_servers.add_transport_type_and_http_fields');
 const STEP_A4 = findStep('mini_app_rows.status_unified_migration');
 const STEP_A5 = findStep('fix standard-anchor tool params (R4-2)');
+const STEP_REBUILD_V2 = findStep('doc platform core tables rebuild v2');
+
+// #1332-bg-b 必修 2：桩里「同名索引存在」时的默认定义 = 该步骤期望的正确定义；
+// 要造同名错定义用 state.indexDefs[table][indexName] 覆盖。
+const EXPECTED_INDEX_DEFS = {
+  idx_mark: { unique: true, columns: ['mark'] },
+  idx_kb_visibility: { unique: false, columns: ['visibility'] },
+  idx_kb_creator: { unique: false, columns: ['creator_id'] },
+  idx_app_status: { unique: false, columns: ['app_id', 'status'] },
+};
 
 const anchorToolParameters = (withTarget) => JSON.stringify(
   withTarget
@@ -82,6 +92,20 @@ function makeStubConnection(state = {}) {
       if (/SELECT INDEX_NAME FROM INFORMATION_SCHEMA\.STATISTICS/.test(text)) {
         const idx = state.indexes?.[params[1]];
         return rowsOf(Array.isArray(idx) && idx.includes(params[2]) ? [{ INDEX_NAME: params[2] }] : []);
+      }
+      // hasIndexDefinition（#1332-bg-b 必修 2：NON_UNIQUE + 按 SEQ_IN_INDEX 排序的列）
+      if (/SELECT NON_UNIQUE, COLUMN_NAME FROM INFORMATION_SCHEMA\.STATISTICS/.test(text)) {
+        const table = params[1];
+        const indexName = params[2];
+        const names = state.indexes?.[table];
+        if (!Array.isArray(names) || !names.includes(indexName)) return rowsOf([]);
+        const def = state.indexDefs?.[table]?.[indexName] ?? EXPECTED_INDEX_DEFS[indexName];
+        if (!def) return rowsOf([{ NON_UNIQUE: 1, COLUMN_NAME: '__stub_no_def__', SEQ_IN_INDEX: 1 }]);
+        return rowsOf(def.columns.map((column, i) => ({
+          NON_UNIQUE: def.unique ? 0 : 1,
+          COLUMN_NAME: column,
+          SEQ_IN_INDEX: i + 1,
+        })));
       }
       // fkRelationshipPresent
       if (/FROM INFORMATION_SCHEMA\.KEY_COLUMN_USAGE/.test(text)) {
@@ -175,6 +199,18 @@ test('A1 skills.mark check：列 + 唯一索引 + 无 NULL 行 三者齐备才 t
   assert.equal(await STEP_A1.check(makeStubConnection(a1Complete({ indexes: { skills: [] } }))), false);
   // 列 + 索引在、回填没做完
   assert.equal(await STEP_A1.check(makeStubConnection(a1Complete({ markNullCount: 2 }))), false);
+  // #1332-bg-b 必修 2：同名但非唯一的 idx_mark ⇒ 唯一约束并未落实，必须判 pending
+  assert.equal(await STEP_A1.check(makeStubConnection(a1Complete({
+    indexDefs: { skills: { idx_mark: { unique: false, columns: ['mark'] } } },
+  }))), false);
+  // 同名且唯一但列不对（不是 mark）⇒ 同样判 pending
+  assert.equal(await STEP_A1.check(makeStubConnection(a1Complete({
+    indexDefs: { skills: { idx_mark: { unique: true, columns: ['name'] } } },
+  }))), false);
+  // 同名同列但多挂了一列（复合索引冒充）⇒ 列数不等也是错定义
+  assert.equal(await STEP_A1.check(makeStubConnection(a1Complete({
+    indexDefs: { skills: { idx_mark: { unique: true, columns: ['mark', 'name'] } } },
+  }))), false);
 });
 
 // ==================== A2 knowledge_bases ====================
@@ -193,6 +229,14 @@ test('A2 knowledge_bases check：两列 + 两索引 + FK + 回填 齐备才 true
   assert.equal(await STEP_A2.check(makeStubConnection(a2Complete({ creatorEmptyCount: 3 }))), false);
   // FK 关系不在且数据可满足 ⇒ 待做
   assert.equal(await STEP_A2.check(makeStubConnection(a2Complete({ fkPresent: false, orphans: 0 }))), false);
+  // #1332-bg-b 必修 2：同名索引但列不对（idx_kb_visibility 挂在 owner_id 上）⇒ 待做
+  assert.equal(await STEP_A2.check(makeStubConnection(a2Complete({
+    indexDefs: { knowledge_bases: { idx_kb_visibility: { unique: false, columns: ['owner_id'] } } },
+  }))), false);
+  // 同名同列但被建成唯一索引 ⇒ 非唯一定义不符，同样待做
+  assert.equal(await STEP_A2.check(makeStubConnection(a2Complete({
+    indexDefs: { knowledge_bases: { idx_kb_creator: { unique: true, columns: ['creator_id'] } } },
+  }))), false);
 });
 
 test('A2 knowledge_bases check：FK 前提不满足（孤立行 / 目标表列缺失）⇒ 判已做过，不造永久 pending', async () => {
@@ -222,6 +266,14 @@ test('A4 mini_app_rows check：status 在 + _status 不在 + idx_app_status 在 
   assert.equal(await STEP_A4.check(makeStubConnection(a4Complete({ hasUnderscoreStatus: true }))), false);
   // status 在、_status 不在，但索引没加 ⇒ 待做
   assert.equal(await STEP_A4.check(makeStubConnection(a4Complete({ indexes: { mini_app_rows: [] } }))), false);
+  // #1332-bg-b 必修 2：同名 idx_app_status 只挂在单列 app_id 上 ⇒ 列不对，必须判 pending
+  assert.equal(await STEP_A4.check(makeStubConnection(a4Complete({
+    indexDefs: { mini_app_rows: { idx_app_status: { unique: false, columns: ['app_id'] } } },
+  }))), false);
+  // 同名同列但被建成唯一索引 ⇒ 非唯一定义不符，同样待做
+  assert.equal(await STEP_A4.check(makeStubConnection(a4Complete({
+    indexDefs: { mini_app_rows: { idx_app_status: { unique: true, columns: ['app_id', 'status'] } } },
+  }))), false);
 });
 
 // ==================== A5 standard-anchor ====================
@@ -278,6 +330,51 @@ test('A5 standard-anchor migrate：DELETE + 12 INSERT 包在事务里，出错�
   assert.ok(!events.includes('commit'), '出错路径绝不能 commit');
   assert.equal(events.filter((e) => e.startsWith('insert:')).length, 12, '前 11 条 INSERT 已发出、第 12 条报错');
   assert.ok(events.includes('insert:st-anchor-write'), '失败的就是最后一条 INSERT');
+});
+
+// ==================== ⑤ doc platform core tables rebuild v2：ADD FK best-effort ====================
+
+/**
+ * ⑤ 的 migrate 专用桩（#1332-bg-b 必修 1）：模拟「子表有孤立行」——所有
+ * ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY 都撞 errno 1452。9 处调用必须显式传
+ * 含 'foreign key constraint' 的忽略表才能把整段 migrate 跑完不抛；把任一处显式忽略表
+ * 删掉（变异注入），这里必须变红。
+ */
+function makeRebuildV2StubConnection() {
+  const calls = [];
+  return {
+    calls,
+    async execute(sql) {
+      const text = String(sql).replace(/\s+/g, ' ').trim();
+      calls.push(text);
+      if (/^SET FOREIGN_KEY_CHECKS/.test(text)) return [[]];
+      // hasTable：⑤ 里问到的表全在
+      if (/SELECT TABLE_NAME FROM INFORMATION_SCHEMA\.TABLES/.test(text)) return [[{ TABLE_NAME: 'x' }]];
+      // hasForeignKey：旧 FK 已被前置步骤拆掉 ⇒ 不再发 DROP FOREIGN KEY
+      if (/SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA\.TABLE_CONSTRAINTS/.test(text)) return [[]];
+      if (/^DROP TABLE IF EXISTS/.test(text)) return [[]];
+      if (/^CREATE TABLE/.test(text)) return [[]];
+      if (/ADD CONSTRAINT .*FOREIGN KEY/.test(text)) {
+        const m = text.match(/ADD CONSTRAINT (\w+)/);
+        throw new Error(`errno 1452: Cannot add or update a child row: a foreign key constraint fails (\`db\`, CONSTRAINT \`${m ? m[1] : 'fk'}\` FOREIGN KEY ...)`);
+      }
+      throw new Error(`未预期的 SQL: ${text.slice(0, 120)}`);
+    },
+  };
+}
+
+test('⑤ rebuild v2 migrate：9 处 ADD FK 全撞孤立行 1452 也必须被显式忽略表吞掉（best-effort 不抛）', async () => {
+  const conn = makeRebuildV2StubConnection();
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await STEP_REBUILD_V2.migrate(conn);
+  } finally {
+    console.log = originalLog;
+  }
+  const fkAdds = conn.calls.filter((c) => /ADD CONSTRAINT .*FOREIGN KEY/.test(c));
+  assert.equal(fkAdds.length, 9, `⑤ 必须发 9 条 ADD FK，实际 ${fkAdds.length} 条`);
+  assert.ok(conn.calls.some((c) => /^SET FOREIGN_KEY_CHECKS = 1/.test(c)), 'finally 必须恢复 FOREIGN_KEY_CHECKS = 1');
 });
 
 // ==================== B safeExecute 默认忽略表 ====================
@@ -391,6 +488,23 @@ test('连库 A1：索引被删 / 回填留 NULL ⇒ check false ⇒ 一次 migra
   }
 });
 
+test('连库 A1（必修 2 判据）：同名非唯一 idx_mark ⇒ check false ⇒ migrate 后索引改唯一且 check true', { skip: SKIP_DB }, async () => {
+  const conn = await openDb();
+  try {
+    assert.equal(await STEP_A1.check(conn), true, '演练库起点应是齐备态');
+    await conn.execute('DROP INDEX idx_mark ON skills');
+    await conn.execute('CREATE INDEX idx_mark ON skills(mark)');
+    assert.equal(await STEP_A1.check(conn), false, '同名非唯一 idx_mark 必须判 pending（只查名字会漏）');
+    await STEP_A1.migrate(conn);
+    assert.equal(await STEP_A1.check(conn), true, 'migrate 一次后必须收敛');
+    assert.equal(await scalar(conn, "SELECT NON_UNIQUE FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = 'skills' AND index_name = 'idx_mark' LIMIT 1"), 0, 'idx_mark 必须变成唯一索引（NON_UNIQUE=0）');
+  } finally {
+    await conn.execute('DROP INDEX IF EXISTS idx_mark ON skills');
+    await conn.execute('ALTER TABLE skills ADD UNIQUE INDEX IF NOT EXISTS idx_mark (mark)');
+    await conn.end();
+  }
+});
+
 test('连库 A2：索引缺失 / FK 缺失 / 回填留空 ⇒ check false ⇒ migrate 一次补齐', { skip: SKIP_DB }, async () => {
   const conn = await openDb();
   try {
@@ -417,7 +531,26 @@ test('连库 A2：索引缺失 / FK 缺失 / 回填留空 ⇒ check false ⇒ mi
       ['knowledge_bases', 'idx_kb_creator']
     );
     assert.equal(idxBack.length, 1, 'idx_kb_creator 必须被补回来');
+
+    // 可选 3（#1332-bg-b）：回填留空用例——标题写了「回填留空」就得真造一行 creator_id = ''。
+    // FK fk_kb_creator 会拦 id 不存在的值（errno 1452，历史行是先有数据后加的 FK），故插行时
+    // 短暂关 FK 检查模拟遗留态；回填后的值指向真用户，FK 自然成立。
+    const [userRows] = await conn.execute('SELECT id FROM users ORDER BY created_at ASC LIMIT 1');
+    assert.ok(userRows.length > 0, '演练库必须至少有一个用户');
+    const drillUserId = userRows[0].id;
+    await conn.execute('SET FOREIGN_KEY_CHECKS = 0');
+    await conn.execute(
+      `INSERT INTO knowledge_bases (id, name, owner_id, creator_id) VALUES ('__drill_a2_backfill__', '回填留空演练行', ?, '')`,
+      [drillUserId]
+    );
+    await conn.execute('SET FOREIGN_KEY_CHECKS = 1');
+    assert.equal(await STEP_A2.check(conn), false, '存在 creator_id = \'\' 的行必须判 pending');
+    await STEP_A2.migrate(conn);
+    assert.equal(await STEP_A2.check(conn), true, '回填完成后 check 必须转 true');
+    const [backfilled] = await conn.execute('SELECT creator_id FROM knowledge_bases WHERE id = ?', ['__drill_a2_backfill__']);
+    assert.equal(backfilled[0].creator_id, drillUserId, 'creator_id 必须被回填为 owner_id');
   } finally {
+    await conn.execute('DELETE FROM knowledge_bases WHERE id = ?', ['__drill_a2_backfill__']);
     await conn.execute('CREATE INDEX IF NOT EXISTS idx_kb_creator ON knowledge_bases(creator_id)');
     const [still] = await conn.execute(
       "SELECT COUNT(*) n FROM information_schema.table_constraints WHERE table_schema = DATABASE() AND table_name = 'knowledge_bases' AND constraint_name = 'fk_kb_creator'"
