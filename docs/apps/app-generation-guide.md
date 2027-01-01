@@ -187,7 +187,6 @@ await this.models.AppClockRegistry.create({
 - `apps/contract-mgr/tick/index.js`
 - `apps/ocr-tool/tick/index.js`
 - `apps/invoice-mgr/tick/index.js`
-- `apps/els/tick/index.js`
 - `apps/current-feature-analyzer/tick/index.js`
 - `lib/doc-pipeline-worker.js`（平台内部流水线，非业务 app）
 

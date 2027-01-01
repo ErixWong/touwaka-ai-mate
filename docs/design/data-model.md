@@ -153,7 +153,7 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 - **id 不承担排序**：这里的「有序」只用于写入局部性与排查可读，排序另用时间列 / 显式 seq，不许让主键兼任排序键。
 - **业务 id ≠ 主键**：`tasks.task_id` 是 12 位小写业务码（`server/controllers/task.controller.js:81` 的 `generateTaskId()`，且嵌在 `workspace_path` 里），**不进登记表**；登记的是表主键。同理 `note_record.record_version` 是 LWW 令牌也不是主键。（切片 3 会把这条规矩同步进 `docs/development/coding-standards.md`——本仓**没有** `docs/development/id-convention.md` 这个文件，别去找。）
 
-下表 72 条逐字取自工单 #1326 契约（「落在哪张表.哪一列」列已按主 agent 现验坐标，非盘点阶段二手坐标）。「切换」列记当前形态：`legacy` = 现仍由 `Utils.newID` 生成、切片 3 切 `newId()`；`—` = 待按切换台账逐条落（见契约 §切换规则）。列宽现状（真库 `information_schema` 实查）：<32 的 id 类列共 34 个，其中 32 个属本单加宽范围（清单在 `attachments` / `kb_*` / `departments` / `positions` / `app_tick_run` / `doc_ocr_*` / `mini_app_files` 等，切片 2 落），`app_invoice_mgr_rows.{seller,buyer}_tax_id` 是税号不动。
+下表 65 条逐字取自工单 #1326 契约（原 72 条，#1327 删除 apps/els 后移除 elb/ewd/esd/ema/enb/erv/esp 七条）（「落在哪张表.哪一列」列已按主 agent 现验坐标，非盘点阶段二手坐标）。「切换」列记当前形态：`legacy` = 现仍由 `Utils.newID` 生成、切片 3 切 `newId()`；`—` = 待按切换台账逐条落（见契约 §切换规则）。列宽现状（真库 `information_schema` 实查）：<32 的 id 类列共 34 个，其中 32 个属本单加宽范围（清单在 `attachments` / `kb_*` / `departments` / `positions` / `app_tick_run` / `doc_ocr_*` / `mini_app_files` 等，切片 2 落），`app_invoice_mgr_rows.{seller,buyer}_tax_id` 是税号不动。
 
 | 前缀 | kind | 落在哪张表.哪一列 | 切换 |
 |------|------|------------------|------|
@@ -189,10 +189,6 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 | `crg` | `cfa_rule_stage` | `app_current_feature_rule_stages.id` | 已切 newId(cfa_rule_stage) |
 | `cmr` | `contract_record` | `contract_v2_main_records.id` | 已切 newId(contract_record) |
 | `cct` | `contract_content` | `app_contract_mgr_v2_content.content_id`（UNIQUE） | 已切 newId(contract_content) |
-| `elb` | `els_library` | `app_els_libraries.id` | 已切 newId(els_library) |
-| `ewd` | `els_word` | `app_els_user_words.id` | 已切 newId(els_word) |
-| `esd` | `els_study_day` | `app_els_user_study_days.id` | 已切 newId(els_study_day) |
-| `ema` | `els_material` | `app_els_materials.id` | 已切 newId(els_material) |
 | `mcs` | `mcp_server` | `mcp_servers.id` | 已切 newId(mcp_server) |
 | `mcc` | `mcp_credential` | `mcp_credentials.id` | 已切 newId(mcp_credential) |
 | `mtc` | `mcp_tools_cache` | `mcp_tools_cache.id` | 已切 newId(mcp_tools_cache) |
@@ -225,9 +221,6 @@ DDL 双侧：`scripts/init-database.js` 基线建表语句与 `scripts/upgrade-d
 | `cno` | `contract_org_node` | `contract_v2_org_nodes.id` | 已切 newId(contract_org_node) |
 | `crow` | `contract_row` | `contract_v2_versions.row_id` / `app_contract_mgr_v2_rows.row_id` / `app_doc_bindings.row_id`（一个 id 落三张表） | 已切 newId(contract_row)（一次生成三表复用） |
 | `cvv` | `contract_version` | `contract_v2_versions.id` | 已切 newId(contract_version) |
-| `enb` | `els_notebook` | `app_els_notebooks.id` | 已切 newId(els_notebook) |
-| `erv` | `els_review` | `app_els_user_reviews.id` | 已切 newId(els_review) |
-| `esp` | `els_preference` | `app_els_user_preferences.id` | 已切 newId(els_preference) |
 | `muc` | `mcp_user_credential` | `mcp_user_credentials.id` | 已切 newId(mcp_user_credential) |
 
 ### 不许登记（`newId()` 管不到，登记反而误导）

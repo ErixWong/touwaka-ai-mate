@@ -413,7 +413,7 @@ const DB_MODELS_CALL_RE = /\.models\s*(?:\.\s*([\w$]+)|\[\s*(['"`])\s*([\w$-]+)\
  * （见 models/init-models.js：`const user_profile = _user_profile.init(...)` 后原样挂进返回值），
  * 所以 `db.models.user_profile` 里的蛇形表名通常**直接**就是 modelFields 的键，不需要手写映射表。
  * 只补两个方向的书写差异归一化（先精确命中，命不中才按候选顺序降级）：
- *   - `-` ↔ `_`：models/system-setting.js 这类带连字符的文件名，里面的 class 名却是 system_setting；
+ *   - `-` ↔ `_`：历史上有过 models/system-setting.js 这类带连字符的文件名（#1327 已删），class 名是 system_setting；
  *   - camelCase → 蛇形：db.models.userProfile → user_profile。
  * 候选名字必须是**真实存在的模型文件名**，否则返回 null（宁可不归属，也不误报）。
  */
@@ -642,7 +642,7 @@ test('守卫有牙：db.models.<蛇形表名>.findAll 形态的假列必须被�
 test('守卫：db.models["<表名>"] 下标与 -/_ 差异同样归属；关联 getter 仍不硬塞', () => {
   const modelFields = new Map([
     ['user_profile', new Set(['id', 'user_id', 'expert_id'])],
-    // models/system-setting.js 里 class 名是 system_setting，db.models 上的访问名带下划线
+    // 带连字符的文件名（历史上 models/system-setting.js，#1327 已删）class 名是 system_setting，db.models 上的访问名带下划线
     ['system-setting', new Set(['id', 'key'])],
   ]);
   const src = `

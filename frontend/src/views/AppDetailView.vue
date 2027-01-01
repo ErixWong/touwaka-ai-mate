@@ -26,7 +26,6 @@ import ContractMgrRuntimeView from '@apps/contract-mgr/frontend/views/AppRuntime
 import ContractMgrV2RuntimeView from '@apps/contract-mgr-v2/frontend/views/AppRuntimeView.vue'
 import CurrentFeatureAnalyzerRuntimeView from '@apps/current-feature-analyzer/frontend/views/CurrentFeatureAnalyzerView.vue'
 import DowntimeAnalyzerRuntimeView from '@apps/downtime-analyzer/frontend/views/AppRuntimeView.vue'
-import ElsRuntimeView from '@apps/els/frontend/views/AppRuntimeView.vue'
 import InvoiceMgrRuntimeView from '@apps/invoice-mgr/frontend/views/AppRuntimeView.vue'
 import OcrToolRuntimeView from '@apps/ocr-tool/frontend/views/AppRuntimeView.vue'
 import ResumeFastScreeningRuntimeView from '@apps/resume-fast-screening/frontend/views/AppRuntimeView.vue'
@@ -37,7 +36,6 @@ const RuntimeComponentModules: Record<string, Component> = {
   'contract-mgr-v2': ContractMgrV2RuntimeView,
   'current-feature-analyzer': CurrentFeatureAnalyzerRuntimeView,
   'downtime-analyzer': DowntimeAnalyzerRuntimeView,
-  'els': ElsRuntimeView,
   'invoice-mgr': InvoiceMgrRuntimeView,
   'ocr-tool': OcrToolRuntimeView,
   'resume-fast-screening': ResumeFastScreeningRuntimeView,

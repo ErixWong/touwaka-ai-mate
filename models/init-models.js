@@ -1,5 +1,7 @@
 import _sequelize from "sequelize";
 const DataTypes = _sequelize.DataTypes;
+import _agent_round from  "./agent_round.js";
+import _agent_transcript_round from  "./agent_transcript_round.js";
 import _ai_model from  "./ai_model.js";
 import _app_action_log from  "./app_action_log.js";
 import _app_clock_registry from  "./app_clock_registry.js";
@@ -12,13 +14,6 @@ import _app_contract_mgr_v2_row from  "./app_contract_mgr_v2_row.js";
 import _app_current_feature_rule_set from  "./app_current_feature_rule_set.js";
 import _app_current_feature_rule_stage from  "./app_current_feature_rule_stage.js";
 import _app_doc_binding from  "./app_doc_binding.js";
-import _app_els_library from  "./app_els_library.js";
-import _app_els_material from  "./app_els_material.js";
-import _app_els_notebook from  "./app_els_notebook.js";
-import _app_els_user_preference from  "./app_els_user_preference.js";
-import _app_els_user_review from  "./app_els_user_review.js";
-import _app_els_user_study_day from  "./app_els_user_study_day.js";
-import _app_els_user_word from  "./app_els_user_word.js";
 import _app_enterprise from  "./app_enterprise.js";
 import _app_invoice_mgr_item from  "./app_invoice_mgr_item.js";
 import _app_invoice_mgr_record from  "./app_invoice_mgr_record.js";
@@ -31,12 +26,14 @@ import _app_tick_run from  "./app_tick_run.js";
 import _attachment_token from  "./attachment_token.js";
 import _attachment from  "./attachment.js";
 import _chat_request from  "./chat_request.js";
+import _chat_tool_call from  "./chat_tool_call.js";
 import _contract_v2_main_record from  "./contract_v2_main_record.js";
 import _contract_v2_org_node from  "./contract_v2_org_node.js";
 import _contract_v2_version from  "./contract_v2_version.js";
 import _department from  "./department.js";
 import _doc_compare_item from  "./doc_compare_item.js";
 import _doc_compare_run from  "./doc_compare_run.js";
+import _doc_content_unit from  "./doc_content_unit.js";
 import _doc_document_tag from  "./doc_document_tag.js";
 import _doc_ocr_image from  "./doc_ocr_image.js";
 import _doc_ocr_result from  "./doc_ocr_result.js";
@@ -57,6 +54,7 @@ import _kb_paragraph from  "./kb_paragraph.js";
 import _kb_section from  "./kb_section.js";
 import _kb_tag from  "./kb_tag.js";
 import _knowledge_basis from  "./knowledge_basis.js";
+import _llm_kit_run_checkpoint from  "./llm_kit_run_checkpoint.js";
 import _mcp_credential from  "./mcp_credential.js";
 import _mcp_server from  "./mcp_server.js";
 import _mcp_tools_cache from  "./mcp_tools_cache.js";
@@ -66,6 +64,7 @@ import _mini_app_file from  "./mini_app_file.js";
 import _mini_app_role_access from  "./mini_app_role_access.js";
 import _mini_app_row from  "./mini_app_row.js";
 import _mini_app from  "./mini_app.js";
+import _note_record from  "./note_record.js";
 import _permission from  "./permission.js";
 import _position from  "./position.js";
 import _provider from  "./provider.js";
@@ -87,6 +86,8 @@ import _user_skill_parameter from  "./user_skill_parameter.js";
 import _user from  "./user.js";
 
 export default function initModels(sequelize) {
+  const agent_round = _agent_round.init(sequelize, DataTypes);
+  const agent_transcript_round = _agent_transcript_round.init(sequelize, DataTypes);
   const ai_model = _ai_model.init(sequelize, DataTypes);
   const app_action_log = _app_action_log.init(sequelize, DataTypes);
   const app_clock_registry = _app_clock_registry.init(sequelize, DataTypes);
@@ -99,13 +100,6 @@ export default function initModels(sequelize) {
   const app_current_feature_rule_set = _app_current_feature_rule_set.init(sequelize, DataTypes);
   const app_current_feature_rule_stage = _app_current_feature_rule_stage.init(sequelize, DataTypes);
   const app_doc_binding = _app_doc_binding.init(sequelize, DataTypes);
-  const app_els_library = _app_els_library.init(sequelize, DataTypes);
-  const app_els_material = _app_els_material.init(sequelize, DataTypes);
-  const app_els_notebook = _app_els_notebook.init(sequelize, DataTypes);
-  const app_els_user_preference = _app_els_user_preference.init(sequelize, DataTypes);
-  const app_els_user_review = _app_els_user_review.init(sequelize, DataTypes);
-  const app_els_user_study_day = _app_els_user_study_day.init(sequelize, DataTypes);
-  const app_els_user_word = _app_els_user_word.init(sequelize, DataTypes);
   const app_enterprise = _app_enterprise.init(sequelize, DataTypes);
   const app_invoice_mgr_item = _app_invoice_mgr_item.init(sequelize, DataTypes);
   const app_invoice_mgr_record = _app_invoice_mgr_record.init(sequelize, DataTypes);
@@ -118,12 +112,14 @@ export default function initModels(sequelize) {
   const attachment_token = _attachment_token.init(sequelize, DataTypes);
   const attachment = _attachment.init(sequelize, DataTypes);
   const chat_request = _chat_request.init(sequelize, DataTypes);
+  const chat_tool_call = _chat_tool_call.init(sequelize, DataTypes);
   const contract_v2_main_record = _contract_v2_main_record.init(sequelize, DataTypes);
   const contract_v2_org_node = _contract_v2_org_node.init(sequelize, DataTypes);
   const contract_v2_version = _contract_v2_version.init(sequelize, DataTypes);
   const department = _department.init(sequelize, DataTypes);
   const doc_compare_item = _doc_compare_item.init(sequelize, DataTypes);
   const doc_compare_run = _doc_compare_run.init(sequelize, DataTypes);
+  const doc_content_unit = _doc_content_unit.init(sequelize, DataTypes);
   const doc_document_tag = _doc_document_tag.init(sequelize, DataTypes);
   const doc_ocr_image = _doc_ocr_image.init(sequelize, DataTypes);
   const doc_ocr_result = _doc_ocr_result.init(sequelize, DataTypes);
@@ -144,6 +140,7 @@ export default function initModels(sequelize) {
   const kb_section = _kb_section.init(sequelize, DataTypes);
   const kb_tag = _kb_tag.init(sequelize, DataTypes);
   const knowledge_basis = _knowledge_basis.init(sequelize, DataTypes);
+  const llm_kit_run_checkpoint = _llm_kit_run_checkpoint.init(sequelize, DataTypes);
   const mcp_credential = _mcp_credential.init(sequelize, DataTypes);
   const mcp_server = _mcp_server.init(sequelize, DataTypes);
   const mcp_tools_cache = _mcp_tools_cache.init(sequelize, DataTypes);
@@ -153,6 +150,7 @@ export default function initModels(sequelize) {
   const mini_app_role_access = _mini_app_role_access.init(sequelize, DataTypes);
   const mini_app_row = _mini_app_row.init(sequelize, DataTypes);
   const mini_app = _mini_app.init(sequelize, DataTypes);
+  const note_record = _note_record.init(sequelize, DataTypes);
   const permission = _permission.init(sequelize, DataTypes);
   const position = _position.init(sequelize, DataTypes);
   const provider = _provider.init(sequelize, DataTypes);
@@ -239,6 +237,8 @@ export default function initModels(sequelize) {
   department.hasMany(position, { as: "positions", foreignKey: "department_id"});
   doc_compare_item.belongsTo(doc_compare_run, { as: "run", foreignKey: "run_id"});
   doc_compare_run.hasMany(doc_compare_item, { as: "doc_compare_items", foreignKey: "run_id"});
+  doc_content_unit.belongsTo(doc_content_unit, { as: "parent", foreignKey: "parent_id"});
+  doc_content_unit.hasMany(doc_content_unit, { as: "doc_content_units", foreignKey: "parent_id"});
   doc_ocr_image.belongsTo(doc_ocr_result, { as: "ocr_result", foreignKey: "ocr_result_id"});
   doc_ocr_result.hasMany(doc_ocr_image, { as: "doc_ocr_images", foreignKey: "ocr_result_id"});
   doc_document_tag.belongsTo(doc_tag, { as: "tag", foreignKey: "tag_id"});
@@ -257,6 +257,8 @@ export default function initModels(sequelize) {
   document_revision.hasMany(doc_compare_run, { as: "doc_compare_runs", foreignKey: "base_version_id"});
   doc_compare_run.belongsTo(document_revision, { as: "target_version", foreignKey: "target_version_id"});
   document_revision.hasMany(doc_compare_run, { as: "target_version_doc_compare_runs", foreignKey: "target_version_id"});
+  doc_content_unit.belongsTo(document_revision, { as: "version", foreignKey: "version_id"});
+  document_revision.hasMany(doc_content_unit, { as: "doc_content_units", foreignKey: "version_id"});
   doc_ocr_result.belongsTo(document_revision, { as: "revision", foreignKey: "revision_id"});
   document_revision.hasMany(doc_ocr_result, { as: "doc_ocr_results", foreignKey: "revision_id"});
   doc_process_run.belongsTo(document_revision, { as: "revision", foreignKey: "revision_id"});
@@ -389,6 +391,8 @@ export default function initModels(sequelize) {
   user.hasMany(user_skill_parameter, { as: "user_skill_parameters", foreignKey: "user_id"});
 
   return {
+    agent_round,
+    agent_transcript_round,
     ai_model,
     app_action_log,
     app_clock_registry,
@@ -401,13 +405,6 @@ export default function initModels(sequelize) {
     app_current_feature_rule_set,
     app_current_feature_rule_stage,
     app_doc_binding,
-    app_els_library,
-    app_els_material,
-    app_els_notebook,
-    app_els_user_preference,
-    app_els_user_review,
-    app_els_user_study_day,
-    app_els_user_word,
     app_enterprise,
     app_invoice_mgr_item,
     app_invoice_mgr_record,
@@ -420,12 +417,14 @@ export default function initModels(sequelize) {
     attachment_token,
     attachment,
     chat_request,
+    chat_tool_call,
     contract_v2_main_record,
     contract_v2_org_node,
     contract_v2_version,
     department,
     doc_compare_item,
     doc_compare_run,
+    doc_content_unit,
     doc_document_tag,
     doc_ocr_image,
     doc_ocr_result,
@@ -446,6 +445,7 @@ export default function initModels(sequelize) {
     kb_section,
     kb_tag,
     knowledge_basis,
+    llm_kit_run_checkpoint,
     mcp_credential,
     mcp_server,
     mcp_tools_cache,
@@ -455,6 +455,7 @@ export default function initModels(sequelize) {
     mini_app_role_access,
     mini_app_row,
     mini_app,
+    note_record,
     permission,
     position,
     provider,
