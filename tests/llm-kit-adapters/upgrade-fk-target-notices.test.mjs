@@ -6,7 +6,7 @@
  *   ② 2 条 notices ⇒ 逐条含 `table.column → refTable.refColumn` 与孤立行数，且**整串逐字**相等
  *      （钉具体字面期望，不写 `includes('1')` 这种谁都能过的断言）。
  *   ③ 12 条 + max=10 ⇒ 恰好列 10 条，再加一条「另有 2 条」汇总；第 11/12 条不许被列出来。
- *   ④ allFkTargetLists() ⇒ 长度等于三份清单并集去重后的条数；每条五个字段非空；同一 name 不重复。
+ *   ④ allFkTargetLists() ⇒ 长度等于四份清单并集去重后的条数；每条五个字段非空；同一 name 不重复。
  *
  * 跑法：node --test tests/llm-kit-adapters/upgrade-fk-target-notices.test.mjs
  */
@@ -24,6 +24,7 @@ const {
   TARGET_FKS_1326,
   EXTENSION_TABLE_FKS,
   ATTACHMENTS_CREATED_BY_FK,
+  DOC_REBUILD_FKS,
 } = await import('../../scripts/upgrade-database.js');
 
 test('formatFkTargetNotices：notices 为空 ⇒ 空字符串（不打印段落）', () => {
@@ -79,11 +80,12 @@ test('formatFkTargetNotices：12 条 + max=10 ⇒ 列 10 条 + 「另有 2 条�
   assert.ok(!out.includes('t_probe_11'), 'max=10 时第 12 条不该被列出来');
 });
 
-test('allFkTargetLists：三份清单并集去重后的条数、五字段非空、同一 name 不重复', () => {
+test('allFkTargetLists：四份清单并集去重后的条数、五字段非空、同一 name 不重复', () => {
   const merged = allFkTargetLists();
-  const source = [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK];
+  // #1332 five：第 ⑤ 步的 10 条目标外键（DOC_REBUILD_FKS）也注册进可见性扫描清单。
+  const source = [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK, ...DOC_REBUILD_FKS];
   const dedup = new Set(source.map((fk) => `${fk.name}|${fk.table}|${fk.column}`));
-  assert.equal(merged.length, dedup.size, '长度必须等于三份清单按 name+table+column 去重后的条数');
+  assert.equal(merged.length, dedup.size, '长度必须等于四份清单按 name+table+column 去重后的条数');
 
   const names = merged.map((fk) => fk.name);
   assert.equal(new Set(names).size, names.length, '同一 name 不许重复出现');
