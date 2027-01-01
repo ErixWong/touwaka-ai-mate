@@ -70,7 +70,9 @@ test('formatFkTargetNotices：12 条 + max=10 ⇒ 列 10 条 + 「另有 2 条�
   assert.equal(lines.length, 11, `应恰好 10 条明细 + 1 条汇总，实得 ${lines.length} 行`);
   assert.equal(lines[0], 't_probe_0.c_probe_0 → p_probe.id (orphans: 1)');
   assert.equal(lines[9], 't_probe_9.c_probe_9 → p_probe.id (orphans: 10)');
-  assert.ok(lines[10].startsWith('另有 2 条'), `汇总行应以「另有 2 条」开头，实得：${lines[10]}`);
+  assert.equal(lines[10], '另有 2 条同类未列', `汇总行逐字期望不符，实得：${lines[10]}`);
+  // #1335 评审：汇总行不许再给「跑 --dry-run 看全量」的空承诺（CLI 本身就是该入口且同样只列 10 条）。
+  assert.ok(!out.includes('--dry-run'), '汇总行不得承诺“跑 --dry-run 看全量”');
 
   // 不许列全 12 条：第 11/12 条的列名不得出现在输出里
   assert.ok(!out.includes('t_probe_10'), 'max=10 时第 11 条不该被列出来');

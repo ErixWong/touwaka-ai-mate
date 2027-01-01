@@ -445,7 +445,8 @@ function formatFkTargetNotices(notices, max = 10) {
     (n) => `${n.table}.${n.column} → ${n.refTable}.${n.refColumn} (orphans: ${n.orphans})`
   );
   const rest = notices.length - lines.length;
-  if (rest > 0) lines.push(`另有 ${rest} 条同类未列（跑 node scripts/upgrade-database.js --dry-run 看全量）`);
+  // #1335 评审：不得给「跑 --dry-run 看全量」这种空承诺——CLI 本身就是该入口，而它同样只列 10 条。
+  if (rest > 0) lines.push(`另有 ${rest} 条同类未列`);
   return lines.join('\n');
 }
 
