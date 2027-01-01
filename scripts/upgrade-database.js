@@ -2604,7 +2604,10 @@ const MIGRATIONS = [
       // 避免"列已补但旧 uk_invoice_number 索引未被替换"时迁移整体被跳过
       const hasUserCol = await hasColumn(conn, 'app_invoice_mgr_rows', 'user_id');
       const hasNewIndex = await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_user_invoice_number');
-      return hasUserCol && hasNewIndex;
+      // #1332：DROP 过旧索引的步骤必须核实**最终对象状态**——旧唯一索引 uk_invoice_number 还
+      // 和新的 uk_user_invoice_number 共存时不算做完（共存期间存量仍按旧的单列唯一约束去重）。
+      const hasOldIndex = await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_invoice_number');
+      return hasUserCol && hasNewIndex && !hasOldIndex;
     },
     migrate: async (conn) => {
       if (!await hasTable(conn, 'app_invoice_mgr_rows')) {
@@ -2683,16 +2686,21 @@ const MIGRATIONS = [
 
       // 索引迁移：删除旧 uk_invoice_number，新建 uk_user_invoice_number
       if (await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_invoice_number')) {
-        try {
-          await conn.execute('ALTER TABLE app_invoice_mgr_rows DROP INDEX uk_invoice_number');
-          console.log('  ✓ Dropped old index uk_invoice_number');
-        } catch (e) {
-          console.log(`  ⚠ Failed to drop uk_invoice_number: ${e.message}`);
-        }
+        // #1332：不再 try/catch 吞成 ⚠ 日志——旧唯一索引没掉干净就是没做完，抛出去进步骤 failed
+        await conn.execute('ALTER TABLE app_invoice_mgr_rows DROP INDEX uk_invoice_number');
+        console.log('  ✓ Dropped old index uk_invoice_number');
       }
 
+      // #1332：新唯一索引的 ADD 不再被 try/catch 吞成 ⚠：存量数据重复 ⇒ 唯一约束建不成
+      // ⇒ 就是要失败进 failed（让人去清数据），而不是打个日志判成功。
+      if (!await hasIndex(conn, 'app_invoice_mgr_rows', 'uk_user_invoice_number')) {
+        await conn.execute(
+          'ALTER TABLE app_invoice_mgr_rows ADD UNIQUE KEY uk_user_invoice_number (user_id, invoice_number)'
+        );
+        console.log('  ✓ Added index uk_user_invoice_number to app_invoice_mgr_rows');
+      }
+      // 5 条二级索引保持宽松：它们不参与唯一性判定，建不成不影响对象状态收敛（工单 A）。
       const missingIndexes = [
-        { name: 'uk_user_invoice_number', def: 'UNIQUE KEY uk_user_invoice_number (user_id, invoice_number)' },
         { name: 'idx_user_id', def: 'INDEX idx_user_id (user_id)' },
         { name: 'idx_seller', def: 'INDEX idx_seller (seller_name)' },
         { name: 'idx_buyer', def: 'INDEX idx_buyer (buyer_name)' },
@@ -3611,12 +3619,10 @@ const MIGRATIONS = [
   {
     name: 'rebind doc_content_units.version_id foreign key to document_revisions',
     check: async (conn) => {
-      const hasTableDocContentUnits = await hasTable(conn, 'doc_content_units');
-      const hasTableDocumentRevisions = await hasTable(conn, 'document_revisions');
-      // #1332：两表任一不存在 ⇒ migrate 自己也只是打「Skipping FK rebind」后 return（本就无活
-      // 可干）⇒ 判已做过，别再判未完成每次启动空跑；两表都在时沿用下方外键目标校验
-      // （version_id 上的外键必须存在且指向 document_revisions，否则 pending 由 migrate 重绑）。
-      if (!hasTableDocContentUnits || !hasTableDocumentRevisions) return true;
+      // #1332：表不在 ⇒ migrate 本就无活可干 ⇒ 判已做过；但 migrate 会做的对象（目标外键 +
+      // 具名索引）都必须被核实**存在**，否则半途态会被判完成、永不收敛。
+      if (!await hasTable(conn, 'doc_content_units')) return true;
+      if (!await hasTable(conn, 'document_revisions')) return true;
 
       const [rows] = await conn.execute(`
         SELECT REFERENCED_TABLE_NAME, CONSTRAINT_NAME
@@ -3627,8 +3633,11 @@ const MIGRATIONS = [
           AND REFERENCED_TABLE_NAME IS NOT NULL
       `);
 
-      if (rows.length === 0) return false;
-      return rows[0].REFERENCED_TABLE_NAME === 'document_revisions';
+      // #1332：必须**恰好一条**外键且指向 document_revisions（同列两条共存不算做完），
+      // 且具名索引 idx_doc_content_units_version_id 存在（工单 C）。
+      if (rows.length !== 1) return false;
+      if (rows[0].REFERENCED_TABLE_NAME !== 'document_revisions') return false;
+      return await hasIndex(conn, 'doc_content_units', 'idx_doc_content_units_version_id');
     },
     migrate: async (conn) => {
       const hasTableDocContentUnits = await hasTable(conn, 'doc_content_units');
@@ -3647,21 +3656,31 @@ const MIGRATIONS = [
           AND REFERENCED_TABLE_NAME IS NOT NULL
       `);
 
-      for (const row of rows) {
-        await safeExecute(conn, `ALTER TABLE doc_content_units DROP FOREIGN KEY ${row.CONSTRAINT_NAME}`);
+      // 具名索引：缺才建、建不了就抛（不再 safeExecute 吞成「成功」——它不在 check 就会判未完成）。
+      // 放在重建外键之前，保证 ADD FK 时已有可用索引，不会被 InnoDB 自动起名建出冗余索引。
+      if (!await hasIndex(conn, 'doc_content_units', 'idx_doc_content_units_version_id')) {
+        await conn.execute('ALTER TABLE doc_content_units ADD INDEX idx_doc_content_units_version_id (version_id)');
+        console.log('  ✓ Added index idx_doc_content_units_version_id to doc_content_units');
       }
 
-      const [indexes] = await conn.execute(`SHOW INDEX FROM doc_content_units WHERE Key_name = 'fk_unit_version'`);
-      if (indexes.length > 0) {
-        await safeExecute(conn, `ALTER TABLE doc_content_units DROP INDEX fk_unit_version`);
+      // #1332：外键已在目标关系（恰好一条且指向 document_revisions）⇒ 不重建，只补上面缺的索引。
+      const alreadyRebound = rows.length === 1 && rows[0].REFERENCED_TABLE_NAME === 'document_revisions';
+      if (!alreadyRebound) {
+        for (const row of rows) {
+          await safeExecute(conn, `ALTER TABLE doc_content_units DROP FOREIGN KEY ${row.CONSTRAINT_NAME}`);
+        }
+
+        const [indexes] = await conn.execute(`SHOW INDEX FROM doc_content_units WHERE Key_name = 'fk_unit_version'`);
+        if (indexes.length > 0) {
+          await safeExecute(conn, `ALTER TABLE doc_content_units DROP INDEX fk_unit_version`);
+        }
+        await conn.execute(`
+          ALTER TABLE doc_content_units
+          ADD CONSTRAINT fk_doc_content_units_revision
+          FOREIGN KEY (version_id) REFERENCES document_revisions(id)
+          ON DELETE CASCADE
+        `);
       }
-      await safeExecute(conn, `ALTER TABLE doc_content_units ADD INDEX idx_doc_content_units_version_id (version_id)`);
-      await conn.execute(`
-        ALTER TABLE doc_content_units
-        ADD CONSTRAINT fk_doc_content_units_revision
-        FOREIGN KEY (version_id) REFERENCES document_revisions(id)
-        ON DELETE CASCADE
-      `);
 
       console.log('  ✓ Rebound doc_content_units.version_id → document_revisions.id');
     }
@@ -3718,11 +3737,25 @@ const MIGRATIONS = [
     // 唯一约束改为「同文档 + 同版本」粒度：同文档不同版本可共存，同版本不重复纳管。
     // current_revision_id 为 NULL 时 MySQL 联合唯一不生效，与文档平台 NULL=版本未定 语义一致。
     name: 'app_standard unique index to document+revision',
-    // check 目标：新联合唯一索引不存在时才需要迁移
-    check: async (conn) => await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision'),
+    // check 目标（#1332）：表不在 ⇒ migrate 本就无活可干 ⇒ 判已做过（原写法表不在时
+    // hasIndex 查询直接抛，被 runMigrationSteps 吞成 failed）；在表的前提下要求新联合唯一
+    // 索引在**且**旧 uk_app_standard_document 不在——DROP 过旧对象的步骤必须核实最终对象状态。
+    check: async (conn) => {
+      if (!await hasTable(conn, 'app_standard')) return true;
+      const hasNewIndex = await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision');
+      const hasOldIndex = await hasIndex(conn, 'app_standard', 'uk_app_standard_document');
+      return hasNewIndex && !hasOldIndex;
+    },
     migrate: async (conn) => {
-      await safeExecute(conn, 'ALTER TABLE app_standard DROP INDEX uk_app_standard_document');
-      await conn.execute('ALTER TABLE app_standard ADD UNIQUE KEY uk_app_standard_document_revision (document_id, current_revision_id)');
+      // 旧唯一索引：存在才 DROP，且**不再用 safeExecute**——它默认吞 'foreign key constraint'，
+      // MariaDB 的 errno 1553（索引被外键需要、删不掉）文案正好命中，会被静默判成做过（工单 B）。
+      if (await hasIndex(conn, 'app_standard', 'uk_app_standard_document')) {
+        await conn.execute('ALTER TABLE app_standard DROP INDEX uk_app_standard_document');
+      }
+      // 新联合唯一索引：缺才建（幂等，重复 migrate 不报 1061）。
+      if (!await hasIndex(conn, 'app_standard', 'uk_app_standard_document_revision')) {
+        await conn.execute('ALTER TABLE app_standard ADD UNIQUE KEY uk_app_standard_document_revision (document_id, current_revision_id)');
+      }
       await safeExecute(conn, 'ALTER TABLE app_standard ADD INDEX idx_document_id (document_id)');
       console.log('  ✓ Dropped uk_app_standard_document → added uk_app_standard_document_revision (document_id, current_revision_id)');
     }
@@ -4846,6 +4879,7 @@ if (isMainModule) {
     : upgrade;
   run()
     .then(result => {
+
       // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
       // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
       // --dry-run 不等于 failed 恒为 0：`check()` 自己抛错也会进 failed（已有用例钉住），
