@@ -152,7 +152,8 @@ function sliceWidenStepSource() {
 
 /**
  * 表名 → [模型文件]：从 init-models.js 的 import 映射解析「在用」模型，再并入没被 import
- * 的孤儿模型（如 knowledge_base.js，仍映射同一张表）。表名一律取模型文件自己声明的 tableName，
+ * 的孤儿模型（历史上如 knowledge_base.js：与 knowledge_basis.js 同映射一张表，#1327 已删；
+ * 目录扫描兑底保留，防未来再漂移时解析漏掉）。表名一律取模型文件自己声明的 tableName，
  * 不靠文件名猜。
  */
 function collectModelsByTable() {
@@ -324,11 +325,11 @@ test('格 4：32 个加宽列在对应模型文件里必须已是 STRING(32)，�
   // 报“没找到该属性”）；解析空转则由下面的采集器自证先红。
   const byTable = collectModelsByTable();
 
-  // 采集器自证（防解析空转把断言变永真）：knowledge_bases 必须解析出两份模型（在用+孤儿），
+  // 采集器自证（防解析空转把断言变永真）：knowledge_bases 必须**恰好**解析出一份模型，且就是
+  // knowledge_basis.js（#1327 已删孤儿重复的 knowledge_base.js，这里钉死不再回流）；
   // 且 32 列涉及的每张表都要能解析到至少一份模型文件。
   const kb = byTable.get('knowledge_bases') || [];
-  assert.ok(kb.includes('models/knowledge_basis.js'), '解析漏了在用的 knowledge_basis.js');
-  assert.ok(kb.includes('models/knowledge_base.js'), '解析漏了孤儿重复的 knowledge_base.js（两份都要覆盖）');
+  assert.deepEqual(kb, ['models/knowledge_basis.js'], 'knowledge_bases 现在只应有一份模型 models/knowledge_basis.js（#1327 已删孤儿重复的 knowledge_base.js）');
   for (const t of [...new Set(EXPECTED_WIDEN_COLUMNS.map((k) => k.split('.')[0]))]) {
     assert.ok((byTable.get(t) || []).length >= 1, `表 ${t} 没解析到任何模型文件，格 4 会空转`);
   }
