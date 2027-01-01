@@ -370,13 +370,28 @@ async function countOrphanRows(connection, fk) {
 }
 
 /**
+ * 目标外键的**前提对象**是否齐备：两端表都在、两端列也都在（#1332 评审必修 1）。
+ * countOrphanRows 直接引用两端列名，任一端列缺失（人工删列/半途崩掉的库）都会让它抛
+ * `Unknown column ... in 'WHERE'`；而「调用方只核了表没核列」时这个异常会掀掉整轮升级。
+ * 语义：缺前提 ⇒ 目标对象不存在 ⇒ 无活可干 ⇒ 调用方按「已做过」跳过，而不是失败。
+ */
+async function fkTargetSchemaPresent(connection, fk) {
+  if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) {
+    return false;
+  }
+  if (!(await hasColumn(connection, fk.table, fk.column))) return false;
+  if (!(await hasColumn(connection, fk.refTable, fk.refColumn))) return false;
+  return true;
+}
+
+/**
  * 返回「两端表都在、数据可满足（无孤立行）、但目标外键关系缺失」的目标 = 真正需要补的外键。
- * 表不在或数据不可满足者被跳过（无活可干 ⇒ 已做过）。三个 FK 步骤共用此谓词核心。
+ * 表或列不在（前提缺失）或数据不可满足者被跳过（无活可干 ⇒ 已做过）。三个 FK 步骤共用此谓词核心。
  */
 async function findUnsatisfiedFkTargets(connection, targets) {
   const unsatisfied = [];
   for (const fk of targets) {
-    if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) continue;
+    if (!(await fkTargetSchemaPresent(connection, fk))) continue;
     if (await fkRelationshipPresent(connection, fk)) continue;
     if ((await countOrphanRows(connection, fk)) > 0) continue;
     unsatisfied.push(fk);
@@ -409,7 +424,7 @@ function allFkTargetLists() {
 async function collectFkTargetNotices(connection) {
   const notices = [];
   for (const fk of allFkTargetLists()) {
-    if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) continue;
+    if (!(await fkTargetSchemaPresent(connection, fk))) continue;
     if (await fkRelationshipPresent(connection, fk)) continue;
     const orphans = await countOrphanRows(connection, fk);
     if (orphans > 0) notices.push({ ...fk, orphans });
@@ -2993,7 +3008,9 @@ const MIGRATIONS = [
       // 否则清掉本列残留旧外键（历史 mini_app_rows 引用）后 ADD 目标外键。DROP/ADD 不再吞错，
       // 真错直接往上抛 ⇒ 进步骤 failed（#1332：半途失败不再静默）。
       for (const u of EXTENSION_TABLE_FKS) {
-        if (!(await hasTable(conn, u.table)) || !(await hasTable(conn, u.refTable))) continue;
+        // 前提（两端表+两端列）不齐 ⇒ 目标对象不存在 ⇒ 无活可干，跳过（#1332 评审必修 1：
+        // 只核表不核列会让下面的 countOrphanRows 抛 Unknown column，整步 failed）。
+        if (!(await fkTargetSchemaPresent(conn, u))) continue;
         if (await fkRelationshipPresent(conn, u)) continue;
         const orphans = await countOrphanRows(conn, u);
         if (orphans > 0) {
@@ -3191,7 +3208,7 @@ const MIGRATIONS = [
       await conn.execute(`ALTER TABLE attachments MODIFY COLUMN created_by VARCHAR(32) DEFAULT NULL COMMENT '上传者ID'`);
       // 建目标外键：仅当 users 在且数据可满足（无孤立 created_by 值）；ADD 失败不再吞，直接
       // 往上抛进 failed（#1332 自愈）；孤立值使 FK 无法建立时记录并跳过（无活可干）。
-      if (await hasTable(conn, 'users')) {
+      if (await fkTargetSchemaPresent(conn, ATTACHMENTS_CREATED_BY_FK)) {
         if ((await countOrphanRows(conn, ATTACHMENTS_CREATED_BY_FK)) === 0) {
           await conn.execute(
             `ALTER TABLE attachments ADD CONSTRAINT \`${ATTACHMENTS_CREATED_BY_FK.name}\` FOREIGN KEY (\`created_by\`) REFERENCES \`users\` (\`id\`) ON DELETE SET NULL`
@@ -4857,7 +4874,14 @@ async function upgrade(args = process.argv.slice(2)) {
 
     // #1332：孤立行导致「跳过补外键」的态必须可见。**新增键**，不动 applied/skipped/failed/pending。
     // dry-run 与 apply 都要填：dry-run 正是运维看见这类态的主入口（needsUpgrade 不因此为真）。
-    results.notices = await collectFkTargetNotices(connection);
+    // #1332 评审必修 1：本扫描跑在逐步 try/catch **之外**，故自己必须永不抛出——缺列/缺索引等
+    // 前提不满足时退化成「没有可看见的条目」，绝不掀掉整轮升级（不改退出码、不动四键）。
+    try {
+      results.notices = await collectFkTargetNotices(connection);
+    } catch (err) {
+      results.notices = [];
+      console.warn(`  ⚠ 目标外键可见性扫描失败，本轮不列同类条目：${err.message}`);
+    }
 
     if (!dryRun && !step) {
       // 创建图片存储目录
@@ -4984,6 +5008,7 @@ export {
   EXTENSION_TABLE_FKS,
   ATTACHMENTS_CREATED_BY_FK,
   fkRelationshipPresent,
+  fkTargetSchemaPresent,
   countOrphanRows,
   findUnsatisfiedFkTargets,
   ensureFkRelationship,
