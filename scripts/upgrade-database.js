@@ -3643,9 +3643,15 @@ const MIGRATIONS = [
       return (await findUnsatisfiedFkTargets(conn, DOC_REBUILD_FKS)).length === 0;
     },
     migrate: async (conn) => {
-      // 1) 两张缺表：与 create 步骤共用 DDL 常量（自带 IF NOT EXISTS，幂等）。
-      await conn.execute(DDL_DOCUMENT_OUTLINES);
-      await conn.execute(DDL_DOC_PROCESS_RUNS);
+      // 1) 两张缺表：**缺什么才补什么**——表在就一条 DDL 都不发（收敛态重复 migrate 必须零 DDL，
+      //    集成守卫 upgrade-doc-rebuild-v2.test.mjs T1 钉住；不能再无条件执行 CREATE 常量）。
+      //    DDL 仍与 create 步骤共用同一份常量（自带 IF NOT EXISTS，双重保险）。
+      if (!(await hasTable(conn, 'document_outlines'))) {
+        await conn.execute(DDL_DOCUMENT_OUTLINES);
+      }
+      if (!(await hasTable(conn, 'doc_process_runs'))) {
+        await conn.execute(DDL_DOC_PROCESS_RUNS);
+      }
 
       // 2) document_chunks 补齐（本步骤不建该表：owner 是 'document_chunks table create'，
       //    表不在就没有补齐对象，留给那个步骤）。
