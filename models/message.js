@@ -144,6 +144,15 @@ export default class message extends Model {
         ]
       },
       {
+        name: "uk_messages_round_seq",
+        unique: true,
+        using: "BTREE",
+        fields: [
+          { name: "round_id" },
+          { name: "sequence_no" },
+        ]
+      },
+      {
         name: "idx_topic",
         using: "BTREE",
         fields: [

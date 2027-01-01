@@ -10,10 +10,10 @@ export default class doc_tag extends Model {
       primaryKey: true,
       comment: "标签ID"
     },
-    org_id: {
+    department_id: {
       type: DataTypes.STRING(32),
       allowNull: false,
-      comment: "组织ID"
+      comment: "部门ID"
     },
     name: {
       type: DataTypes.STRING(100),
@@ -50,19 +50,19 @@ export default class doc_tag extends Model {
         ]
       },
       {
-        name: "idx_org_name",
+        name: "idx_dept_name",
         unique: true,
         using: "BTREE",
         fields: [
-          { name: "org_id" },
+          { name: "department_id" },
           { name: "name" },
         ]
       },
       {
-        name: "idx_org",
+        name: "idx_dept",
         using: "BTREE",
         fields: [
-          { name: "org_id" },
+          { name: "department_id" },
         ]
       },
     ]

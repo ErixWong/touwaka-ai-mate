@@ -120,6 +120,7 @@ export default class mini_app_row extends Model {
         using: "BTREE",
         fields: [
           { name: "app_id" },
+          { name: "status" },
         ]
       },
     ]
