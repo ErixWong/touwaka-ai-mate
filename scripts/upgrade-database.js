@@ -384,6 +384,56 @@ async function findUnsatisfiedFkTargets(connection, targets) {
   return unsatisfied;
 }
 
+/**
+ * 三份目标外键清单（#1326 加宽步骤 / 扩展表 / attachments.created_by）合并去重。
+ * 去重口径：name + table + column（#1332 可见性扫描用；不改变三份清单本身）。
+ */
+function allFkTargetLists() {
+  const seen = new Set();
+  const merged = [];
+  for (const fk of [...TARGET_FKS_1326, ...EXTENSION_TABLE_FKS, ATTACHMENTS_CREATED_BY_FK]) {
+    const key = `${fk.name}|${fk.table}|${fk.column}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...fk });
+  }
+  return merged;
+}
+
+/**
+ * 「两端表都在、目标关系缺失、但子列有孤立行」的目标 = 物理上建不成外键、只能人工清数据的那些。
+ * 不阻塞升级判定（needsUpgrade 不因此为真），只是必须让人看见（#1332）——否则这种态只出现在
+ * migrate 运行时的 ⚠ 日志里，而 needsUpgrade 为 false 时连那段日志都不会跑。
+ * @returns {Promise<Array<{name:string,table:string,column:string,refTable:string,refColumn:string,deleteRule:string,updateRule:string,orphans:number}>>}
+ */
+async function collectFkTargetNotices(connection) {
+  const notices = [];
+  for (const fk of allFkTargetLists()) {
+    if (!(await hasTable(connection, fk.table)) || !(await hasTable(connection, fk.refTable))) continue;
+    if (await fkRelationshipPresent(connection, fk)) continue;
+    const orphans = await countOrphanRows(connection, fk);
+    if (orphans > 0) notices.push({ ...fk, orphans });
+  }
+  return notices;
+}
+
+/**
+ * 纯函数：把 notices 排成可读文本（无库也能测）。最多列 max 条，其余汇总成「另有 K 条」。
+ * @param {Array<{table:string,column:string,refTable:string,refColumn:string,orphans:number}>} notices
+ * @param {number} max
+ * @returns {string} 每行 `<table>.<column> → <refTable>.<refColumn> (orphans: N)`；notices 为空返回 ''
+ */
+function formatFkTargetNotices(notices, max = 10) {
+  if (!Array.isArray(notices) || notices.length === 0) return '';
+  const limit = Number.isInteger(max) && max > 0 ? max : 10;
+  const lines = notices.slice(0, limit).map(
+    (n) => `${n.table}.${n.column} → ${n.refTable}.${n.refColumn} (orphans: ${n.orphans})`
+  );
+  const rest = notices.length - lines.length;
+  if (rest > 0) lines.push(`另有 ${rest} 条同类未列（跑 node scripts/upgrade-database.js --dry-run 看全量）`);
+  return lines.join('\n');
+}
+
 /** 补齐一条目标外键（按引用规则）：关系已存在则跳过（幂等），否则 ADD，ADD 失败照抛（进 failed）。 */
 async function ensureFkRelationship(connection, fk) {
   if (await fkRelationshipPresent(connection, fk)) return false;
@@ -4789,6 +4839,10 @@ async function upgrade(args = process.argv.slice(2)) {
 
     const results = await runMigrationSteps(connection, { dryRun, step });
 
+    // #1332：孤立行导致「跳过补外键」的态必须可见。**新增键**，不动 applied/skipped/failed/pending。
+    // dry-run 与 apply 都要填：dry-run 正是运维看见这类态的主入口（needsUpgrade 不因此为真）。
+    results.notices = await collectFkTargetNotices(connection);
+
     if (!dryRun && !step) {
       // 创建图片存储目录
       const imagesDir = path.resolve(KB_IMAGES_ROOT);
@@ -4879,6 +4933,13 @@ if (isMainModule) {
     : upgrade;
   run()
     .then(result => {
+      // #1332：在 📊 Upgrade Summary 之后补打 notices（孤立行挡住的目标外键）。
+      // 不改变 exit code：这是数据问题（要人工清数据），不是升级失败。
+      const notices = Array.isArray(result?.notices) ? result.notices : [];
+      if (notices.length > 0) {
+        console.log(`\n⚠ 目标外键因孤立行未补：${notices.length} 条（数据问题，需人工清理；不阻塞升级判定）`);
+        formatFkTargetNotices(notices).split('\n').forEach(line => console.log(`  - ${line}`));
+      }
 
       // --dry-run-notes-scope-refs 走 previewNotesScopeRefMigration，不返回结果、也不给退出码。
       // upgrade 正常返回（没抛）不等于成功：有步骤失败就要打出来并非 0 退出（issue #1332）。
@@ -4910,6 +4971,9 @@ export {
   countOrphanRows,
   findUnsatisfiedFkTargets,
   ensureFkRelationship,
+  allFkTargetLists,
+  collectFkTargetNotices,
+  formatFkTargetNotices,
   parseUpgradeOptions,
   runMigrationSteps,
   summarizeUpgradeOutcome,
