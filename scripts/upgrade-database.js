@@ -156,9 +156,14 @@ async function hasIndex(connection, tableName, indexName) {
 }
 
 /**
- * 安全执行 SQL（忽略重复/已存在错误）
+ * 安全执行 SQL（只忽略「重复 / 已存在」这一类幂等噪声）。
+ *
+ * #1332-bg B：默认忽略表**不含** `'foreign key constraint'`。那个子串会把真实失败一起吞掉
+ * （errno 1553「Cannot drop index … needed in a foreign key constraint」、
+ * 1215「Cannot add foreign key constraint」），失败就此不可见。确实要把 FK 类错误当
+ * 尽力而为的调用方，必须**显式**传自己的 errorMessages 并写明理由。
  */
-async function safeExecute(connection, sql, errorMessages = ['Duplicate', 'already exists', 'foreign key constraint']) {
+async function safeExecute(connection, sql, errorMessages = ['Duplicate', 'already exists']) {
   try {
     await connection.execute(sql);
     return true;
@@ -346,6 +351,45 @@ const EXTENSION_TABLE_FKS = Object.freeze([
 
 /** #1332：attachments.created_by 加宽步骤的目标外键（1 条）。 */
 const ATTACHMENTS_CREATED_BY_FK = Object.freeze({ name: 'fk_attachments_created_by', table: 'attachments', column: 'created_by', refTable: 'users', refColumn: 'id', deleteRule: 'SET NULL', updateRule: 'NO ACTION' });
+
+/**
+ * #1332-bg A2：knowledge_bases.creator_id → users.id 的目标外键描述。
+ * check 与 migrate 共用同一份描述（deleteRule 与历史 ADD CONSTRAINT 原文一致：ON DELETE CASCADE），
+ * 避免「check 判的条件」和「migrate 建的对象」各说各话。
+ */
+const KB_CREATOR_FK = Object.freeze({ name: 'fk_kb_creator', table: 'knowledge_bases', column: 'creator_id', refTable: 'users', refColumn: 'id', deleteRule: 'CASCADE', updateRule: 'NO ACTION' });
+
+/**
+ * #1332-bg A5：standard-anchor 技能应有的 12 个工具名（与 R4-2 的 INSERT 清单一一对应）。
+ * check 用它核实「12 个工具行齐全」；改 migrate 的工具清单时必须同步这里。
+ */
+const STANDARD_ANCHOR_TOOL_NAMES = Object.freeze([
+  'parse_anchor',
+  'list_revision_sections',
+  'read_section_context',
+  'read_revision_content',
+  'get_section_locator',
+  'find_documents_by_standard_code',
+  'find_documents_by_standard_name',
+  'get_document_revisions',
+  'select_revision_candidate',
+  'find_section_candidates',
+  'list_reference_gaps',
+  'write_anchor_result',
+]);
+
+/** #1332-bg A5：parameters 可能是对象也可能是 JSON 文本（取决于存储/驱动），统一成对象再判字段。 */
+function parseToolParameters(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 /** 目标外键关系是否已存在（按两端列匹配，**不**匹配约束名）。 */
 async function fkRelationshipPresent(connection, fk) {
@@ -667,21 +711,37 @@ const MIGRATIONS = [
   // mark 字段作为技能的语义标识，用于生成稳定的 tool_name
   {
     name: 'skills.mark column add',
-    check: async (conn) => await hasColumn(conn, 'skills', 'mark'),
+    // #1332-bg A1：check 核实这一步的**最终对象状态**——列在 **且** 唯一索引 idx_mark 在
+    // **且** 回填完成（没有 mark IS NULL 的行）。原来只看 hasColumn(mark) 把「列加了但索引/
+    // 回填没做」的半途态判成已做过，此后再也不会重试。
+    check: async (conn) => {
+      if (!(await hasColumn(conn, 'skills', 'mark'))) return false;
+      if (!(await hasIndex(conn, 'skills', 'idx_mark'))) return false;
+      const [nullRows] = await conn.execute(
+        'SELECT COUNT(*) AS pending_count FROM skills WHERE mark IS NULL'
+      );
+      return Number(nullRows[0].pending_count) === 0;
+    },
     migrate: async (conn) => {
       // 1. 添加 mark 字段（允许 NULL，后续填充数据后改为 NOT NULL）
-      await conn.execute(`
-        ALTER TABLE skills
-        ADD COLUMN mark VARCHAR(50) NULL COMMENT '技能标识（不可编辑，唯一），用于生成 tool_name'
-      `);
-      console.log('  ✓ Added mark column to skills table');
+      // #1332-bg A1：对象缺失才建、DDL 一律不吞错 ⇒ 半途态（列在、索引不在）重跑一次即收敛，
+      // 而不是撞 Duplicate 后被吞掉、check 仍为 false。
+      if (!(await hasColumn(conn, 'skills', 'mark'))) {
+        await conn.execute(`
+          ALTER TABLE skills
+          ADD COLUMN mark VARCHAR(50) NULL COMMENT '技能标识（不可编辑，唯一），用于生成 tool_name'
+        `);
+        console.log('  ✓ Added mark column to skills table');
+      }
 
-      // 2. 添加唯一索引
-      await conn.execute(`
-        ALTER TABLE skills
-        ADD UNIQUE INDEX idx_mark (mark)
-      `);
-      console.log('  ✓ Added unique index on skills.mark');
+      // 2. 添加唯一索引（真错照抛，不进 safeExecute 的吞错路径）
+      if (!(await hasIndex(conn, 'skills', 'idx_mark'))) {
+        await conn.execute(`
+          ALTER TABLE skills
+          ADD UNIQUE INDEX idx_mark (mark)
+        `);
+        console.log('  ✓ Added unique index on skills.mark');
+      }
 
       // 3. 为现有技能生成 mark 值
       // 规则：基于 name 字段 slugify，或使用已有的语义化 id
@@ -728,56 +788,90 @@ const MIGRATIONS = [
   // 添加 visibility、creator_id 字段，实现三级可见性
   {
     name: 'knowledge_bases.visibility and creator_id columns add',
-    check: async (conn) => await hasColumn(conn, 'knowledge_bases', 'visibility'),
+    // #1332-bg A2：最终对象状态 = visibility 与 creator_id 两列都在 **且** idx_kb_visibility /
+    // idx_kb_creator 两个索引都在 **且** fk_kb_creator 关系就位 **且** 回填完成（无 creator_id = '' 行）。
+    // FK 沿用本仓既有约定：前提对象不在（两端表/列缺）或数据不可满足（有孤立行）⇒ 无活可干
+    // ⇒ 判已做过，不造永久 pending（同 fkTargetSchemaPresent / countOrphanRows 的用法）。
+    check: async (conn) => {
+      if (!(await hasColumn(conn, 'knowledge_bases', 'visibility'))) return false;
+      if (!(await hasColumn(conn, 'knowledge_bases', 'creator_id'))) return false;
+      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_visibility'))) return false;
+      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_creator'))) return false;
+      const [backfill] = await conn.execute(
+        `SELECT COUNT(*) AS pending_count FROM knowledge_bases WHERE creator_id = ''`
+      );
+      if (Number(backfill[0].pending_count) > 0) return false;
+      if (await fkTargetSchemaPresent(conn, KB_CREATOR_FK)) {
+        if (!(await fkRelationshipPresent(conn, KB_CREATOR_FK))) {
+          const orphans = await countOrphanRows(conn, KB_CREATOR_FK);
+          if (orphans === 0) return false;
+        }
+      }
+      return true;
+    },
     migrate: async (conn) => {
+      // #1332-bg A2：每个目标对象**缺失才建**，索引/外键不再走 safeExecute 吞错
+      // ⇒ 半途态（列在、索引不在 / 索引在、FK 不在 / 回填没做）重跑一次就补齐。
       // 1. 添加 visibility 字段
-      await conn.execute(`
+      if (!(await hasColumn(conn, 'knowledge_bases', 'visibility'))) {
+        await conn.execute(`
         ALTER TABLE knowledge_bases
         ADD COLUMN visibility ENUM('owner', 'department', 'all') DEFAULT 'owner'
           COMMENT '公开级别：owner=仅管理员, department=部门可见, all=全员可见'
           AFTER description
       `);
-      console.log('  ✓ Added visibility column to knowledge_bases table');
+        console.log('  ✓ Added visibility column to knowledge_bases table');
+      }
 
       // 2. 添加 creator_id 字段
-      await conn.execute(`
+      if (!(await hasColumn(conn, 'knowledge_bases', 'creator_id'))) {
+        await conn.execute(`
         ALTER TABLE knowledge_bases
         ADD COLUMN creator_id VARCHAR(32) NOT NULL DEFAULT ''
           COMMENT '创建者ID'
           AFTER owner_id
       `);
-      console.log('  ✓ Added creator_id column to knowledge_bases table');
+        console.log('  ✓ Added creator_id column to knowledge_bases table');
+      }
 
-      // 3. 修改 owner_id 字段注释
+      // 3. 修改 owner_id 字段注释（MODIFY 本身幂等，无需判存在）
       await conn.execute(`
         ALTER TABLE knowledge_bases
         MODIFY COLUMN owner_id VARCHAR(32) NOT NULL COMMENT '知识库管理员ID'
       `);
       console.log('  ✓ Updated owner_id column comment');
 
-      // 4. 添加索引
-      await safeExecute(conn, `
+      // 4. 添加索引（真错照抛，不进 safeExecute 的吞错路径）
+      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_visibility'))) {
+        await conn.execute(`
         CREATE INDEX idx_kb_visibility ON knowledge_bases(visibility)
       `);
-      console.log('  ✓ Added idx_kb_visibility index');
+        console.log('  ✓ Added idx_kb_visibility index');
+      }
 
-      await safeExecute(conn, `
+      if (!(await hasIndex(conn, 'knowledge_bases', 'idx_kb_creator'))) {
+        await conn.execute(`
         CREATE INDEX idx_kb_creator ON knowledge_bases(creator_id)
       `);
-      console.log('  ✓ Added idx_kb_creator index');
+        console.log('  ✓ Added idx_kb_creator index');
+      }
 
-      // 5. 添加外键约束
-      await safeExecute(conn, `
-        ALTER TABLE knowledge_bases
-        ADD CONSTRAINT fk_kb_creator FOREIGN KEY (creator_id) REFERENCES users(id) ON DELETE CASCADE
-      `);
-      console.log('  ✓ Added fk_kb_creator foreign key');
-
-      // 6. 数据迁移：现有数据 creator_id = owner_id
+      // 5. 数据迁移：现有数据 creator_id = owner_id
+      //    必须先回填再加外键：creator_id 的默认值是 ''，而库里不存在 id = '' 的用户，
+      //    原顺序（先加 FK 再回填）撞的就是 errno 1452——正是被 safeExecute 吞掉的那类真失败。
       await conn.execute(`
         UPDATE knowledge_bases SET creator_id = owner_id WHERE creator_id = ''
       `);
       console.log('  ✓ Migrated existing data: creator_id = owner_id');
+
+      // 6. 添加外键约束 fk_kb_creator：前提不在（两端表/列缺）或有孤立行 ⇒ 目标对象不可满足
+      //    ⇒ 按既有约定跳过（无活可干）；前提齐备且无孤立行时 ADD 失败照抛（进 failed）。
+      if (await fkTargetSchemaPresent(conn, KB_CREATOR_FK)
+        && !(await fkRelationshipPresent(conn, KB_CREATOR_FK))
+        && (await countOrphanRows(conn, KB_CREATOR_FK)) === 0) {
+        await ensureFkRelationship(conn, KB_CREATOR_FK);
+        console.log('  ✓ Added fk_kb_creator foreign key');
+      }
     }
   },
 
@@ -1377,24 +1471,35 @@ const MIGRATIONS = [
   // ==================== MCP HTTP 传输支持 ====================
   {
     name: 'mcp_servers.add_transport_type_and_http_fields',
-    check: async (conn) => await hasColumn(conn, 'mcp_servers', 'transport_type'),
+    // #1332-bg A3：最终对象状态 = transport_type / url / headers 三列都在 **且** 回填完成
+    // （没有 transport_type IS NULL 的行）。原来只看 transport_type 一列，只加了它就走不完后面两列。
+    check: async (conn) => {
+      if (!(await hasColumn(conn, 'mcp_servers', 'transport_type'))) return false;
+      if (!(await hasColumn(conn, 'mcp_servers', 'url'))) return false;
+      if (!(await hasColumn(conn, 'mcp_servers', 'headers'))) return false;
+      const [nullRows] = await conn.execute(
+        `SELECT COUNT(*) AS pending_count FROM mcp_servers WHERE transport_type IS NULL`
+      );
+      return Number(nullRows[0].pending_count) === 0;
+    },
     migrate: async (conn) => {
-      // 添加 transport_type 字段
-      await conn.execute(`
+      // 添加 transport_type 字段（#1332-bg A3：逐列判存在再 ADD ⇒ 半途态重跑也能补齐；
+      // DDL 不走 safeExecute，真失败照抛进 failed）
+      if (!(await hasColumn(conn, 'mcp_servers', 'transport_type'))) await conn.execute(`
         ALTER TABLE mcp_servers 
         ADD COLUMN transport_type ENUM('stdio', 'http', 'sse') DEFAULT 'stdio' COMMENT 'MCP 传输类型：stdio=标准输入输出, http=HTTP Stream, sse=Server-Sent Events'
       `);
       console.log('  ✓ Added transport_type column to mcp_servers');
 
       // 添加 url 字段（HTTP MCP Server 地址）
-      await conn.execute(`
+      if (!(await hasColumn(conn, 'mcp_servers', 'url'))) await conn.execute(`
         ALTER TABLE mcp_servers 
         ADD COLUMN url VARCHAR(512) NULL COMMENT 'HTTP MCP Server URL（transport_type=http 时使用）'
       `);
       console.log('  ✓ Added url column to mcp_servers');
 
       // 添加 headers 字段（HTTP 请求头）
-      await conn.execute(`
+      if (!(await hasColumn(conn, 'mcp_servers', 'headers'))) await conn.execute(`
         ALTER TABLE mcp_servers 
         ADD COLUMN headers TEXT NULL COMMENT 'HTTP Headers，JSON 格式（transport_type=http 时使用）'
       `);
@@ -1535,7 +1640,12 @@ const MIGRATIONS = [
         SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS 
         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'mini_app_rows' AND COLUMN_NAME = 'status'
       `, [DB_CONFIG.database]);
-      return statusRows.length > 0; // 已有 status 则跳过
+      // #1332-bg A4：最终对象状态 = status 在 **且** _status 已不在 **且** idx_app_status 在。
+      // DROP 过的对象必须核实它真的没了（#1332 第 3 步定下的规则）；只看 status 一列会把
+      // 「改名成功但索引没加」与「_status 还挂着」这类半途态判成已做过。
+      if (statusRows.length === 0) return false;
+      if (await hasColumn(conn, 'mini_app_rows', '_status')) return false;
+      return await hasIndex(conn, 'mini_app_rows', 'idx_app_status');
     },
     migrate: async (conn) => {
       // 检查当前字段状态
@@ -1548,31 +1658,32 @@ const MIGRATIONS = [
       const hasUnderscoreStatus = rows.some(r => r.COLUMN_NAME === '_status');
       const isGenerated = rows.some(r => r.COLUMN_NAME === '_status' && r.EXTRA?.includes('GENERATED'));
 
-      if (hasStatus) {
-        console.log('  ✓ status column already exists, skipping');
-        return;
-      }
-
-      if (hasUnderscoreStatus) {
-        if (isGenerated) {
-          // GENERATED 列：先删除后创建
-          console.log('  ⚠️ Found GENERATED _status, removing and creating entity status');
-          await conn.execute(`ALTER TABLE mini_app_rows DROP COLUMN _status`);
-          await conn.execute(`ALTER TABLE mini_app_rows ADD COLUMN status VARCHAR(64) DEFAULT 'pending_ocr'`);
+      // #1332-bg A4：原来 `if (hasStatus) return;` 会在「status 已在但索引没加」时直接早退，
+      // 半途态永远收敛不了。改成：缺什么补什么，最后统一补索引（DDL 不吞错）。
+      if (!hasStatus) {
+        if (hasUnderscoreStatus) {
+          if (isGenerated) {
+            // GENERATED 列：先删除后创建（DROP 掉的对象由 check 核实它真的没了）
+            console.log('  ⚠️ Found GENERATED _status, removing and creating entity status');
+            await conn.execute(`ALTER TABLE mini_app_rows DROP COLUMN _status`);
+            await conn.execute(`ALTER TABLE mini_app_rows ADD COLUMN status VARCHAR(64) DEFAULT 'pending_ocr'`);
+          } else {
+            // 实体列：直接重命名
+            console.log('  ✓ Renaming entity _status to status');
+            await conn.execute(`ALTER TABLE mini_app_rows CHANGE COLUMN _status status VARCHAR(64) DEFAULT 'pending_ocr'`);
+          }
         } else {
-          // 实体列：直接重命名
-          console.log('  ✓ Renaming entity _status to status');
-          await conn.execute(`ALTER TABLE mini_app_rows CHANGE COLUMN _status status VARCHAR(64) DEFAULT 'pending_ocr'`);
+          // 都不存在：直接创建
+          console.log('  ✓ Creating new status column');
+          await conn.execute(`ALTER TABLE mini_app_rows ADD COLUMN status VARCHAR(64) DEFAULT 'pending_ocr'`);
         }
-      } else {
-        // 都不存在：直接创建
-        console.log('  ✓ Creating new status column');
-        await conn.execute(`ALTER TABLE mini_app_rows ADD COLUMN status VARCHAR(64) DEFAULT 'pending_ocr'`);
       }
 
-      // 添加索引（如果不存在）
-      await conn.execute(`ALTER TABLE mini_app_rows ADD INDEX IF NOT EXISTS idx_app_status (app_id, status)`);
-      console.log('  ✓ Added idx_app_status index');
+      // 添加索引（如果不存在）；真错照抛，不进 safeExecute 的吞错路径
+      if (!(await hasIndex(conn, 'mini_app_rows', 'idx_app_status'))) {
+        await conn.execute(`ALTER TABLE mini_app_rows ADD INDEX IF NOT EXISTS idx_app_status (app_id, status)`);
+        console.log('  ✓ Added idx_app_status index');
+      }
     }
   },
 
@@ -4015,18 +4126,26 @@ const MIGRATIONS = [
   // 已运行过的实例需要此迁移补充完整。新安装不受影响（上面迁移已包含完整参数）。
   {
     name: 'fix standard-anchor tool params (R4-2)',
+    // #1332-bg A5：check 必须核实这一步的**全部**结果——该技能下 12 个工具行齐全 **且**
+    // write_anchor_result 的 parameters 里含 target_outline_id。原来的「没有 write_anchor_result
+    // 行 ⇒ 返回 true（跳过）」正好把「DELETE 之后崩掉、该技能工具永久 0 行」判成已做过。
     check: async (conn) => {
-      const [rows] = await conn.execute(
-        "SELECT parameters FROM skill_tools WHERE name = 'write_anchor_result' AND skill_id IN (SELECT id FROM skills WHERE name = 'standard-anchor')"
+      const [skillRows] = await conn.execute(
+        "SELECT id FROM skills WHERE name = 'standard-anchor'"
       );
-      if (rows.length === 0) return true; // 无记录，跳过
-      try {
-        const params = typeof rows[0].parameters === 'string' ? JSON.parse(rows[0].parameters) : rows[0].parameters;
-        // 检查是否缺 target_outline_id（说明是 R3-2 旧版手写参数）
-        return params?.properties?.target_outline_id !== undefined;
-      } catch {
-        return false; // JSON 解析失败，需要修复
+      if (skillRows.length === 0) return true; // 无该技能，无活可干 ⇒ 判已做过
+      const [toolRows] = await conn.execute(
+        'SELECT name, parameters FROM skill_tools WHERE skill_id = ?',
+        [skillRows[0].id]
+      );
+      const byName = new Map(toolRows.map((row) => [row.name, row.parameters]));
+      for (const toolName of STANDARD_ANCHOR_TOOL_NAMES) {
+        // 12 行缺任一 ⇒ 待做（含半途崩后的 0 行态）
+        if (!byName.has(toolName)) return false;
       }
+      // 检查是否缺 target_outline_id（说明是 R3-2 旧版手写参数）
+      const params = parseToolParameters(byName.get('write_anchor_result'));
+      return params?.properties?.target_outline_id !== undefined;
     },
     migrate: async (conn) => {
       const [skillRows] = await conn.execute(
@@ -4036,6 +4155,10 @@ const MIGRATIONS = [
       const skillId = skillRows[0].id;
       const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
 
+      // #1332-bg A5：DELETE 清的是该技能的**全部**工具，紧随其后的 12 条 INSERT 必须同生共死。
+      // 原来非事务：中途崩 ⇒ 该技能工具永久 0 行，而旧 check 还判已做过 ⇒ 永不重试。
+      await conn.beginTransaction();
+      try {
       // 删除旧工具，重新插入完整参数
       await conn.execute('DELETE FROM skill_tools WHERE skill_id = ?', [skillId]);
       console.log('  ✓ Cleared stale standard-anchor tools');
@@ -4061,6 +4184,13 @@ const MIGRATIONS = [
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           t
         );
+      }
+
+      await conn.commit();
+      } catch (error) {
+        // 半途失败（连接断、某条 INSERT 撞约束）⇒ 回滚：DELETE 一并撤销，旧工具行原样保留，再把错抛出去。
+        await conn.rollback();
+        throw error;
       }
       console.log('  ✓ Re-registered 12 standard-anchor tools with full params');
     }
@@ -4822,6 +4952,12 @@ async function runMigrationSteps(
 
       console.log(`⏳ Applying: ${migration.name}...`);
       await migration.migrate(connection);
+      // #1332-bg C：migrate 没抛**不等于**这一步做完了。重跑 check 核实最终对象状态；
+      // 仍 false（migrate 是空跑 / 只做成一半 / check 与 migrate 口径不一致）⇒ 记 failed，
+      // 绝不记 Applied。配合 summarizeUpgradeOutcome 按 failed 判定 ⇒ CLI 退出码 1。
+      if (!(await migration.check(connection))) {
+        throw new Error('迁移后自检仍未通过（migrate 后 check 仍为 false）');
+      }
       console.log(`  ✅ Applied: ${migration.name}`);
       results.applied.push(migration.name);
     } catch (error) {
