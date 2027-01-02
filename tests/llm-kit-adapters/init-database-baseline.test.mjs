@@ -103,12 +103,13 @@ const KNOWN_UPGRADE_ONLY_TABLES = [
 ];
 
 /**
- * 两侧都建、但 DDL 已经漂了的历史表（逐字段比对时显式豁免）。
- * 唯一已知漂移：`user_skill_parameters.skill_id` —— init 是 VARCHAR(32)，
- * upgrade 是 VARCHAR(64)（dev 库实测 varchar(64)）。属 #1179 范围外的存量漂移，
- * 已写进执行报告，不在本单动 DDL。清单同样**只许缩小**。
+ * 两侧都建、但 DDL 已经漂了的历史表（逐字段比对时显式豁免）。清单**只许缩小**。
+ *
+ * 历史唯一豁免 `user_skill_parameters.skill_id`（init VARCHAR(32) vs upgrade VARCHAR(64)，
+ * dev 库实测 varchar(64)）已在 #1327-c 把 init 侧对齐到 VARCHAR(64)，本清单清空；
+ * 今后再出现两侧漂移必须先对齐 DDL，而不是往这里塞表名。
  */
-const KNOWN_BOTH_SIDES_DRIFT_TABLES = ['user_skill_parameters'];
+const KNOWN_BOTH_SIDES_DRIFT_TABLES = [];
 
 /** 归一化：折叠空白、去掉 CREATE 头（与 tests/llm-kit-adapters/transcript-rounds-ddl.test.mjs 同一手法） */
 function normalizeCreateTable(sql) {

@@ -2246,6 +2246,9 @@ const MIGRATIONS = [
   // ==================== 文档平台辅助表（基于 document_*） ====================
 
   // 1. doc_tags - 标签主表
+  // #1327-c：列名对齐 dev 库/模型（`models/doc_tag.js`）的 `department_id`（原 DDL 写的是
+  // `org_id`，与运行期使用方 lib/document-search-service.js、server/controllers/doc.controller.js
+  // 的模型形状漂移）。已按旧形状建过表的库由紧随其后的改名步骤收敛。
   {
     name: 'doc_tags table create',
     check: async (conn) => await hasTable(conn, 'doc_tags'),
@@ -2253,17 +2256,109 @@ const MIGRATIONS = [
       await conn.execute(`
         CREATE TABLE doc_tags (
           id VARCHAR(32) NOT NULL COMMENT '标签ID',
-          org_id VARCHAR(32) NOT NULL COMMENT '组织ID',
+          department_id VARCHAR(32) NOT NULL COMMENT '部门ID',
           name VARCHAR(100) NOT NULL COMMENT '标签名称',
           description TEXT NULL COMMENT '标签描述',
           created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
           PRIMARY KEY (id),
-          UNIQUE INDEX idx_org_name (org_id, name),
-          INDEX idx_org (org_id)
+          UNIQUE INDEX idx_dept_name (department_id, name),
+          INDEX idx_dept (department_id)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='标签主表'
       `);
       console.log('  ✓ Created doc_tags table');
+    }
+  },
+
+  // 1a. #1327-c：doc_tags 旧形状（org_id + idx_org_name + idx_org）→ 现形状（department_id +
+  // idx_dept_name + idx_dept）的幂等对齐。约定同 #1332：check 核实**最终对象状态**、
+  // migrate 缺什么补什么、DDL 不吞错；表从未建过 ⇒ 判「已做过」（同 `rebind doc_content_units…`
+  // 的 `if (!await hasTable(...)) return true`）。
+  {
+    name: 'doc_tags.org_id rename to department_id (#1327-c)',
+    check: async (conn) => {
+      if (!await hasTable(conn, 'doc_tags')) return true;
+      if (!await hasColumn(conn, 'doc_tags', 'department_id')) return false;
+      if (!await hasIndexDefinition(conn, 'doc_tags', 'idx_dept_name', { unique: true, columns: ['department_id', 'name'] })) return false;
+      if (!await hasIndexDefinition(conn, 'doc_tags', 'idx_dept', { unique: false, columns: ['department_id'] })) return false;
+      return true;
+    },
+    migrate: async (conn) => {
+      if (!await hasTable(conn, 'doc_tags')) {
+        console.log('  ⏭️  Skipping doc_tags rename: doc_tags table does not exist');
+        return;
+      }
+
+      // 1. 列改名：org_id 在、department_id 不在 ⇒ CHANGE（数据随列走；挂在 org_id 上的
+      //    索引会自动跟随改名后的列，下面按定义补齐时再把旧名索引拆掉重建）。两边都在的
+      //    半途态不改名（不许默默丢数据），只往下收敛索引。
+      if (await hasColumn(conn, 'doc_tags', 'org_id') && !await hasColumn(conn, 'doc_tags', 'department_id')) {
+        await conn.execute(`
+          ALTER TABLE doc_tags
+          CHANGE COLUMN org_id department_id VARCHAR(32) NOT NULL COMMENT '部门ID'
+        `);
+        console.log('  ✓ Renamed doc_tags.org_id -> department_id');
+      }
+
+      // 2. 唯一索引 idx_dept_name：定义不对就按名先 DROP 再 ADD（照 skills.mark column add 的
+      //    #1332-bg-b 必修 2 写法；改名后旧索引 idx_org_name 仍挂在 department_id,name 上、
+      //    只是名字不对，所以先 DROP 旧名再按目标名重建）。
+      if (await hasColumn(conn, 'doc_tags', 'department_id')) {
+        if (!await hasIndexDefinition(conn, 'doc_tags', 'idx_dept_name', { unique: true, columns: ['department_id', 'name'] })) {
+          if (await hasIndex(conn, 'doc_tags', 'idx_dept_name')) {
+            await conn.execute('ALTER TABLE doc_tags DROP INDEX idx_dept_name');
+            console.log('  ✓ Dropped wrongly-defined doc_tags.idx_dept_name');
+          }
+          if (await hasIndex(conn, 'doc_tags', 'idx_org_name')) {
+            await conn.execute('ALTER TABLE doc_tags DROP INDEX idx_org_name');
+            console.log('  ✓ Dropped legacy doc_tags.idx_org_name');
+          }
+          await conn.execute(`
+            ALTER TABLE doc_tags
+            ADD UNIQUE INDEX idx_dept_name (department_id, name)
+          `);
+          console.log('  ✓ Added unique index doc_tags.idx_dept_name');
+        }
+
+        // 3. 普通索引 idx_dept：同上。
+        if (!await hasIndexDefinition(conn, 'doc_tags', 'idx_dept', { unique: false, columns: ['department_id'] })) {
+          if (await hasIndex(conn, 'doc_tags', 'idx_dept')) {
+            await conn.execute('ALTER TABLE doc_tags DROP INDEX idx_dept');
+            console.log('  ✓ Dropped wrongly-defined doc_tags.idx_dept');
+          }
+          if (await hasIndex(conn, 'doc_tags', 'idx_org')) {
+            await conn.execute('ALTER TABLE doc_tags DROP INDEX idx_org');
+            console.log('  ✓ Dropped legacy doc_tags.idx_org');
+          }
+          await conn.execute(`
+            ALTER TABLE doc_tags
+            ADD INDEX idx_dept (department_id)
+          `);
+          console.log('  ✓ Added index doc_tags.idx_dept');
+        }
+      }
+    }
+  },
+
+  // 1b. #1327-c：kb_paragraphs.embedding 维度对齐（init/旧建库是 VECTOR(384)，dev 库、
+  // `models/kb_paragraph.js` 与 lib/vector-utils.js 的 DB_VECTOR_DIM=1536 都是 1536）。
+  // 表/列不在 ⇒ 判「已做过」；主 agent 实测 MariaDB 11.7 带数据 MODIFY 成功、行不丢，
+  // 但旧 384 维向量值不再有效（migrate 里打提示，需要重新 embedding）。
+  {
+    name: 'kb_paragraphs.embedding widen to vector(1536) (#1327-c)',
+    check: async (conn) => {
+      if (!await hasTable(conn, 'kb_paragraphs')) return true;
+      if (!await hasColumn(conn, 'kb_paragraphs', 'embedding')) return true;
+      const columnType = await getColumnType(conn, 'kb_paragraphs', 'embedding');
+      return normalizeColumnType(columnType) === 'vector(1536)';
+    },
+    migrate: async (conn) => {
+      await conn.execute(`
+        ALTER TABLE kb_paragraphs
+        MODIFY COLUMN embedding VECTOR(1536) COMMENT '向量（只有知识点才向量化）'
+      `);
+      console.log('  ✓ Widened kb_paragraphs.embedding to VECTOR(1536)');
+      console.log('  ⚠️  已有的 384 维向量值不再有效（列已改 1536 维，行不丢），知识点需要重新 embedding');
     }
   },
 
