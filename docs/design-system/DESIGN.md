@@ -3,22 +3,27 @@
 > 适用范围：`frontend/`（Vue 3 + TypeScript + Vite + Element Plus）。
 > 本文是**视觉/交互**规范；架构与数据模型设计见 `docs/design/`（两回事，别混）。
 > 内容以当前代码事实为准（抽取自 `frontend/src`），与代码冲突时以代码为准并顺手改本文。
+> 另注：`frontend/vite.config.ts` 把 `../apps/**/frontend/components` 也纳入组件自动注册；那些 app 前端组件只用 `--el-*` 变量，不用 §2 的项目 token。
 
 ---
 
 ## 1. 设计原则
 
-1. **优先复用 Element Plus**：已有 Element Plus 组件可覆盖的场景，优先复用，不重复造轮子。操作按钮、图标、按钮组默认用原生 `el-button` / `el-button-group` / `@element-plus/icons-vue`，**禁止手搓内联 SVG 或自定义按钮皮肤**替代原生组件（除非有明确设计需求与视觉稿支撑）。
+1. **优先复用 Element Plus**：已有 Element Plus 组件可覆盖的场景，优先复用，不重复造轮子。操作按钮、图标、按钮组默认用原生 `el-button` / `el-button-group` / `@element-plus/icons-vue`，**禁止手搓内联 SVG 或自定义按钮皮肤**替代原生组件（除非有明确设计需求与视觉稿支撑）。**注意**：这也是「新代码怎么写」的约定，不是现状——`frontend/src` 目前仍有 30 处 `<svg>` 分布在 14 个文件（含业务组件）。
 2. **用户可见文本一律走 i18n**：`frontend/src/i18n/locales/zh-CN.ts` / `en-US.ts`，不要在模板里写死中文。
 3. **字段名全程 snake_case**：前端不私自做 snake_case ↔ camelCase 转换（见根 `AGENTS.md` §2.2 / §5.3）。
-4. **颜色走 CSS 变量**：主题由 `frontend/src/App.vue` 的 `:root` 变量驱动（含 `[data-theme="dark"]` 暗色变量），新样式用 `var(--token, #fallback)`，不要裸写 hex。
+4. **颜色走 CSS 变量**：主题由 `frontend/src/App.vue` 的 `:root` 变量驱动（含 `[data-theme="dark"]` 暗色变量），新样式用 `var(--token, #fallback)`，不要裸写 hex。**注意**：当前组件里仍大量硬编码 hex、且另有一族未定义的 CSS 变量（见 §8）——本节是「新代码怎么写的约定」，不是对现状的描述。
 5. **品牌可配置**：应用名与 logo 图标来自运行时配置（`/branding` → `stores/systemSettings.ts`），不要在前端写死。
 
 ---
 
 ## 2. 颜色（Design Tokens）
 
-定义位置：`frontend/src/App.vue`（全局 `:root`）。用法：`var(--primary-color)` 或带 fallback 的 `var(--primary-color, #2196f3)`。
+定义位置：`frontend/src/App.vue`（全局 `:root`，共 31 个 token）。用法：`var(--primary-color)` 或带 fallback 的 `var(--primary-color, #2196f3)`。
+
+实测使用频次（`frontend/src` 全文 grep `var(--x`）：`--border-color` 204、`--text-secondary` 191、`--primary-color` 149、`--text-primary` 122、`--hover-bg` 47、`--bg-secondary` 42、`--secondary-bg` 39、`--text-tertiary` 38、`--card-bg` 36、`--primary-light` 20、`--error-color` 16、`--primary-hover` 14、`--border-light` 13、`--bg-tertiary` 11、`--success-color` 7、`--bg-primary` 5、`--sidebar-bg` 5、`--main-bg` 3、`--warning-color` 3、`--danger-color` 2、`--header-bg` 1、`--radius-md` 1；`--primary-color-dark` / `--danger-color-dark` / `--radius-sm` / `--radius-lg` / `--spacing-*` 五个都是 **0 次**。
+
+> ⚠️ **未定义变量族**（只靠 fallback 生效，不要新增）：全仓共 **58 个** `var(--x)` 引用的名字在 `frontend/src` 里**没有任何定义**（`--el-*` 除外）。高频的有：`--color-text-secondary`（32）、`--color-bg-secondary`（24）、`--color-primary`（18）、`--code-bg`（17）、`--input-bg`（13）、`--color-text-primary`（13）、`--color-bg-primary`（12）、`--text-hint`（7）、`--error-bg`（7）、`--color-text-tertiary`（7）、`--primary-color-light`（6）、`--primary-bg` / `--message-bg` / `--dialog-bg` / `--color-danger` / `--code-color`（各 4）、`--color-primary-dark` / `--bg-hover` / `--avatar-bg` / `--table-row-alt-bg` / `--table-header-bg` / `--blockquote-bg`（各 3）……。另有 `--color-border`（43 次）只在**未被任何入口 import 的** `assets/base.css`（`:30`/`:45`）里有定义，同样等于未生效。
 
 ### 2.1 主色
 
@@ -79,10 +84,11 @@
   - 正文/表单：`13px`（最多）、`14px`
   - 辅助/标签/说明：`12px`，极小 `11px`
   - 小标题：`16px`、`18px`
-  - 页面标题/大标题：`20px`、`24px`
+  - 页面标题：`18px`、`20px`；特大标题：`24px`
   - 大数字/空态图标：`28px`、`48px`
+  - 零星使用：`15px`（21 次）、`10px`（11 次）
 
-约定：正文 ≥ 13px；≤ 12px 只用于辅助信息；页面标题 18–20px。
+约定（与上表一一对应）：正文 ≥ 13px；≤ 12px 只用于辅助信息（`11px` / `10px` 属极小辅助文字）；页面标题 18–20px；特大标题 24px；大数字 28px；空态图标 48px。
 
 ---
 
@@ -102,7 +108,7 @@
 | `--radius-md` | `8px` |
 | `--radius-lg` | `12px` |
 
-实测常用圆角：`4px` / `6px` / `8px` / `12px`，胶囊 `999px`；大圆角（`16px`）少用。
+实测圆角出现次数（按 `border-radius:` 声明**首值**统计，含 `12px 12px 0 0`、`10px 0 0 10px` 这类多值写法，各 1 处；`border-radius: 50%` 另有 33 处）：`6px`(119) > `8px`(116) > `4px`(76) > `12px`(37) > `10px`(18) > `3px`(15) > `16px`(8) > `999px`(6)。token 只覆盖 6/8/12 三档，且 `--radius-sm` / `--radius-lg` 实测 0 次、`--radius-md` 1 次；`--spacing-*` 五个 token 实测 0 次使用——**实际代码以硬编码 px 为主**，新代码按 §1 约定优先用 token。
 
 ---
 
@@ -114,7 +120,7 @@
   - 导航项 `.nav-link`：`padding: 8px 16px`、`gap: 6px`、`border-radius: 8px`、`color: var(--text-secondary)`；hover 底色 `--hover-bg`、文字 `--text-primary`；激活态底色 `--primary-light`。
 - 滚动条：`::-webkit-scrollbar` 宽/高 `6px`；thumb `rgba(0,0,0,.2)`，hover `rgba(0,0,0,.3)`，圆角 `3px`；track 透明。
 - 动效：交互元素过渡 `0.2s`；全局 `@keyframes fadeIn`（`0.3s ease-out`）与 `slideIn`（`translateY(10px)` + 淡入）。
-- 响应式：仅 `index.html` 的 `viewport` meta；**没有**统一断点体系，各组件 scoped 自处理。
+- 响应式：全局层面只有 `index.html` 的 `viewport` meta；断点在**各组件 scoped 内自处理**（`frontend/src` 共 30 处 `@media`，分布在 18 个 `.vue`，`max-width: 768px` 为主流 14 处，如 `AppHeader.vue:378` 隐藏 `.logo-text`/`.nav-text`），**没有**统一断点体系。
 
 ---
 
@@ -124,20 +130,22 @@
 - 图标：用 `@element-plus/icons-vue`（`<el-icon>`），不要手写内联 SVG 代替原生图标。
 - 按钮语义：主操作 `type="primary"`；危险操作 `type="danger"`；次要/取消用默认按钮。
 - 自定义通用组件优先复用：`components/common/Toast.vue`（全局挂在 `App.vue`）、`components/Pagination.vue`、`components/ModelSelector.vue`、`components/panel/*` 等。
-- 页面/组件样式用 `<style scoped>`；全局样式只放在 `App.vue`。
+- 页面/组件样式用 `<style scoped>`（共 104 个）；全局非 scoped 样式目前只有 `App.vue`（另有未路由的 Vue 脚手架遗留 `views/AboutView.vue` 也带一个非 scoped `<style>`，不要照抄）。
 
 ---
 
 ## 7. 品牌（Branding）
 
-- 运行时配置：`GET /branding` → `branding.app_name` / `branding.logo_icon`（`frontend/src/stores/systemSettings.ts` 的 `loadBranding()`，默认 `app_name: 'Touwaka Mate'`，`logo_icon: '🤖'`）。
-- 渲染位置：`AppHeader.vue` 的 `.logo-icon` / `.logo-text`；`index.html` 的 `<title>Touwaka Mate</title>` 与 `meta description`。
+- 运行时配置：`GET /branding` → `branding.app_name` / `branding.logo_icon`（`frontend/src/stores/systemSettings.ts` 的 `loadBranding()`；默认值在 `frontend/src/utils/branding.ts`：`DEFAULT_BRANDING_APP_NAME = 'Touwaka Mate'`、`DEFAULT_BRANDING_LOGO_ICON = '🤖'`，`getDisplayableLogoIcon` 会拒绝 `http(s)://` 与长度 > 10 的值并回退默认）。
+- 渲染位置：`AppHeader.vue`（`.logo-icon` / `.logo-text`）、`LoginView.vue` / `RegisterView.vue`（`brandingAppName` / `brandingLogoIcon`）、`router/index.ts` 的 `document.title = to.meta.title ? \`${title} - ${appName}\` : appName`。`index.html` 的静态 `<title>Touwaka Mate</title>` 只是首屏占位（路由就绪后被覆盖）。
 - 约定：不要在组件里写死应用名/logo 图标。
 
 ---
 
 ## 8. 已知遗留（不要照抄）
 
-- `frontend/src/assets/base.css` 与 `main.css` 是 Vue 脚手架遗留（`--vt-c-*`、`#app { max-width: 1280px }` 等），**未被任何入口 import**（`main.ts` 只 import 了 Element Plus 的 message 样式）——新代码不要引用。
-- Element Plus 主色**未覆盖**（全仓无 `--el-color-primary` 定义），组件里直接写 `var(--el-color-primary)` 的地方会拿到 Element Plus 默认主色 `#409eff`，与项目 `--primary-color #2196f3` 不一致。
+- `frontend/src/assets/base.css` 与 `main.css` 是 Vue 脚手架遗留（`--vt-c-*`、`#app { max-width: 1280px }` 等），**未被任何入口 import**（`main.ts` 只 import 了 Element Plus 的 `message` 与 `message-box` 样式）——新代码不要引用。`views/AboutView.vue`、`components/HelloWorld.vue`、`components/TheWelcome.vue` 也是全仓无引用的脚手架遗留（`TheWelcome.vue` 引用的 `components/WelcomeItem.vue` 与 `components/icons/*` 5 个内联 SVG 随它一起闲置）。
+- **token 大量未被使用**：`--spacing-*`（5 个）0 次、`--radius-sm`/`--radius-lg` 0 次、`--radius-md` 1 次、`--primary-color-dark`/`--danger-color-dark` 0 次——组件实际以硬编码 px/hex 为主（见 §2 / §4 频次）。
+- **未定义的 CSS 变量族**（见 §2 前言）：全仓共 58 个 `var(--x)` 名字无任何定义（`--el-*` 除外），只靠 `var(--x, fallback)` 生效；`--color-border`（43 次）只在未被 import 的 `assets/base.css` 里有定义。新代码不要再用这种名字。
+- Element Plus 主色**未覆盖**（全仓无 `--el-color-primary` 定义），组件里直接写 `var(--el-color-primary)` 的地方（21 处）会拿到 Element Plus 默认主色 `#409eff`，与项目 `--primary-color #2196f3` 不一致。
 - 组件内硬编码 hex 仍很多（`#666` 198 次、`#e0e0e0` 194 次、`#2196f3` 144 次、`#333` 138 次、`#fff` 102 次、`#f5f5f5` 83 次……），多数写成 `var(--x, #fallback)`——新代码应直接使用变量（fallback 可留）。

@@ -28,5 +28,9 @@ frontend/auto-imports.d.ts
 # 任务文档
 docs/tasks/
 
+# BMad 本地产物（bmad setup 从全局 skill 拷入的脚本/配置与 planning 输出，不入库）
+_bmad/
+_bmad-output/
+
 # 标准管理 demo 设计稿（本地参考，不入库）
 apps/standard-mgr/demo.html
