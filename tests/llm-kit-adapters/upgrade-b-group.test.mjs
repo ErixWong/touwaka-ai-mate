@@ -433,6 +433,19 @@ function makeDocRebuildStub(state) {
         state.columns.document_chunks.chunk_type = { type: m[1].toLowerCase(), nullable: true, comment: m[2] ?? '' };
         return [[]];
       }
+      // #1332 five-e 可选 2：5 列循环的「类型一致仅可空性不符 ⇒ MODIFY 放宽」分支。
+      // 实现发 `ALTER TABLE document_chunks MODIFY COLUMN ${col.add}`（col.add = 完整列定义，自带
+      // COMMENT）；此前桩会把它落到「未预期的 SQL」抛错 ⇒ 桩与实现不同步。按语句回写
+      // type（小写）/nullable/comment，与实现同源。
+      const modCol = text.match(/^ALTER TABLE document_chunks MODIFY COLUMN (\w+) ([A-Za-z]+(?:\(\d+\))?) (NULL|NOT NULL)(?: COMMENT '(.*)')?$/);
+      if (modCol) {
+        state.columns.document_chunks[modCol[1]] = {
+          type: modCol[2].toLowerCase(),
+          nullable: modCol[3] === 'NULL',
+          comment: modCol[4] ?? '',
+        };
+        return [[]];
+      }
       const dropIdx = text.match(/^ALTER TABLE document_chunks DROP INDEX `(\w+)`/);
       if (dropIdx) {
         destructive.push(text);
@@ -617,6 +630,33 @@ test('⑤ B‴ migrate 桩：v1 legacy 形状一次收敛；全程零 DROP / 零
   }
 });
 
+test('⑤ B‴ 桩 MODIFY 分支：legacy 库 from_line 在且 int NOT NULL ⇒ migrate 走 MODIFY 放宽（不是 ADD），桩回写后收敛（#1332 five-e 可选 2）', async () => {
+  const state = docRebuildLegacyV1State();
+  // 注入半途态（D1 的桩同构）：列在、类型仍是 int、只有可空性不符。
+  state.columns.document_chunks.from_line = { type: 'int', nullable: false, comment: '起始行号' };
+  const conn = makeDocRebuildStub(state);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await STEP_REBUILD_V2.check(conn), false, 'from_line NOT NULL（类型一致、仅可空性不符）必须判 pending');
+    // 桩若没同步实现的新 MODIFY 分支，这里会直接撞「未预期的 SQL」抛错。
+    await STEP_REBUILD_V2.migrate(conn);
+    const ddl = conn.calls.filter((c) => !/^SELECT/.test(c));
+    assert.ok(
+      ddl.some((c) => /^ALTER TABLE document_chunks MODIFY COLUMN from_line INT NULL COMMENT '起始行号'$/.test(c)),
+      `列在、仅可空性不符 ⇒ 必须复用 col.add 发 MODIFY 放宽，实际：${ddl.join(' | ')}`,
+    );
+    assert.ok(!ddl.some((c) => /ADD COLUMN from_line/.test(c)), '列已在 ⇒ 不得再发 ADD COLUMN from_line');
+    const relaxed = conn.state.columns.document_chunks.from_line;
+    assert.equal(relaxed.type, 'int', '类型原样保留（按语句回写）');
+    assert.equal(relaxed.nullable, true, '可空性按语句放宽');
+    assert.equal(relaxed.comment, '起始行号', '语句里带的 COMMENT 一并回写（与实现一致）');
+    assert.equal(await STEP_REBUILD_V2.check(conn), true, '放宽后整步必须收敛');
+  } finally {
+    console.log = originalLog;
+  }
+});
+
 test('⑤ B‴ 同列错规则 FK：按列 DROP 再按目标规则 ADD，不留双外键（验收 4）', async () => {
   const state = docRebuildConvergedState();
   state.fks = state.fks.map((fk) => (fk.constraint === 'fk_chunk_outline' ? { ...fk, deleteRule: 'CASCADE' } : fk));
@@ -699,6 +739,16 @@ test('⑤ B‴ 静态守卫：check/migrate 共用规格常量，旧机制归零
     assert.ok(!banned.test(checkSrc), `⑤ check 不得自写 FK 判定：${banned}`);
   }
   assert.ok(migrateSrc.includes('DOC_REBUILD_FKS') && migrateSrc.includes('ensureFkRelationship'), 'migrate 必须走同一份目标清单 + 公共补齐原语');
+
+  // #1332 five-e 可选 1：chunk_type 的 MODIFY 不得退回硬编码取值域/硬编码注释（five-d 必修 2 的
+  // bug 源头）。抓这个 bug 的连库用例（D3，upgrade-doc-rebuild-v2）平时全 skip（DB_NAME 不在
+  // 演练库白名单），静态守卫才是常驻护栏。
+  // 在**去注释后的源码**上匹配（migrate.toString() 含 JS 注释，注释里引用历史字面量不该被误伤）；
+  // 正则不写右括号 + `\s*` 可跨行，`ENUM(\n 'paragraph',\n 'chunk'` 这类写法也能咬住。
+  // 边界：只盯 migrate 这一层——若将来挪进模块级 helper，由 D3 连库用例作第二道闸。
+  const migrateSrcNoComments = migrateSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.ok(!/ENUM\(\s*'paragraph'\s*,\s*'chunk'/i.test(migrateSrcNoComments), '⑤ migrate 不得再硬编码 chunk_type 的 ENUM 取值域（#1332 five-d 必修 2）');
+  assert.ok(!/COMMENT '分段类型/.test(migrateSrcNoComments), '⑤ migrate 不得硬编码 chunk_type 注释（#1332 five-d 必修 2）');
 
   // 单一 DDL 来源：两张表在 create 步骤与 ⑤ 引用同一份常量
   const outlinesCreate = findStep('document_outlines table create').migrate.toString();

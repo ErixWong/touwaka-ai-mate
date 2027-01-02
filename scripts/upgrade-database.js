@@ -2298,6 +2298,11 @@ const MIGRATIONS = [
           CHANGE COLUMN org_id department_id VARCHAR(32) NOT NULL COMMENT '部门ID'
         `);
         console.log('  ✓ Renamed doc_tags.org_id -> department_id');
+      } else if (await hasColumn(conn, 'doc_tags', 'org_id') && await hasColumn(conn, 'doc_tags', 'department_id')) {
+        // #1332 five-e 可选 4：两列并存的半途态（改名半崩/手工补列没回填）下 CHANGE 会被跳过，
+        // 旧行为是**静默**留着 org_id（check 只看 department_id+索引 ⇒ 步骤报 Applied 零提示）。
+        // 不许自动删列（可能丢数据），只打显式告警请人工核对；索引照旧往下收敛。
+        console.warn('  ⚠️  doc_tags 同时存在 org_id 与 department_id（半途态），未自动删列，请人工核对');
       }
 
       // 2. 唯一索引 idx_dept_name：定义不对就按名先 DROP 再 ADD（照 skills.mark column add 的
@@ -2353,6 +2358,17 @@ const MIGRATIONS = [
       return normalizeColumnType(columnType) === 'vector(1536)';
     },
     migrate: async (conn) => {
+      // #1332 five-e 可选 3：正常路径 check 已挡（表/列不在 ⇒ 判已做过），这两道守卫只防
+      // **直接调 step.migrate(conn)** 时撞 Table/Column doesn't exist，与紧邻的
+      // `doc_tags.org_id rename…` 的 hasTable 守卫写法对称。
+      if (!await hasTable(conn, 'kb_paragraphs')) {
+        console.log('  ⏭️  Skipping kb_paragraphs embedding widen: table does not exist');
+        return;
+      }
+      if (!await hasColumn(conn, 'kb_paragraphs', 'embedding')) {
+        console.log('  ⏭️  Skipping kb_paragraphs embedding widen: column does not exist');
+        return;
+      }
       await conn.execute(`
         ALTER TABLE kb_paragraphs
         MODIFY COLUMN embedding VECTOR(1536) COMMENT '向量（只有知识点才向量化）'
@@ -3822,7 +3838,7 @@ const MIGRATIONS = [
 
         // chunk_type 只放宽可空，不 DROP（见 DOC_REBUILD_CHUNK_TYPE_RELAX 注释）。
         // #1332 five-d 必修 2：MODIFY 必须**保留现有 COLUMN_TYPE 与 COLUMN_COMMENT**（先从
-        // INFORMATION_SCHEMA 读再原样拼）：旧版硬编码 ENUM('paragraph','chunk') 会把宽枚举库
+        // INFORMATION_SCHEMA 读再原样拼）：旧版硬编码取值域（paragraph/chunk 两值）会把宽枚举库
         // （如带 custom 取值）的取值域收窄（严格模式 Data truncated / 非严格静默截断改数据），
         // 硬编码注释也会覆盖库内真实注释。只放宽可空、不碰 ENUM 取值域、不覆盖注释；
         // 注释单引号按 SQL 标准 '' 转义，注释为空就不带 COMMENT 子句。规格表

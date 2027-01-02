@@ -20,6 +20,13 @@
  *          ENUM('paragraph','chunk') + 硬编码注释：严格模式 Data truncated，非严格静默截断）。
  *     D4 = 必修 1（后半）：content 列缺失 ⇒ migrate 走 ADD COLUMN … LONGTEXT NULL（旧实现
  *          直接 MODIFY ⇒ Unknown column 'content'）。
+ *     D5 = issue #1332 five-e 可选 5（前半）：content 是**族外**类型（INT）⇒ check false ⇒
+ *          migrate 抛显式错误（消息含 content 与文本/字符族语义），列形状原样不动、零 DDL。
+ *          （取证边界：工单举例的 JSON 在本机 MariaDB 11.7 不可用——JSON 是 longtext 别名，
+ *          INFORMATION_SCHEMA 报 COLUMN_TYPE=longtext，落在族内；工单同句允许的 INT 才是真族外。）
+ *     D6 = issue #1332 five-e 可选 5（后半）：content 是 LONGTEXT NOT NULL（族内、仅可空性不符）
+ *          ⇒ check false ⇒ migrate 发 MODIFY COLUMN content LONGTEXT NULL ⇒ check true、
+ *          列变 longtext+YES、数据不丢、二次 migrate 零 DDL。
  *
  * 断言按 **B‴ 的新行为**写（非破坏补齐：不 DROP TABLE / 不 DROP FK / 不开 FOREIGN_KEY_CHECKS=0、
  * 数据一行不丢、chunk_type 保留但改可空、缺什么补什么、幂等重跑零 DDL）。在旧实现（DROP+CREATE
@@ -1486,6 +1493,106 @@ test('D4 content 列缺失：check false ⇒ migrate 走 ADD COLUMN … LONGTEXT
       sqlLog2.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
       [],
       `D4 修复后第二次 migrate 必须零 DDL，实际：${sqlLog2.filter(isDdlSql).join(' | ')}`,
+    );
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+// ==================== D5/D6（#1332 five-e 可选 5：content 的两个未覆盖分支）====================
+// ⑤ 的 content 分支有四条路：列缺⇒ADD / 族内⇒MODIFY 扩宽 / 「族内仅可空性不符」⇒MODIFY 放宽 /
+// 族外⇒显式报错。D4 钉了第一条，既有收敛路径只碰「TEXT→LONGTEXT 扩宽」；D5/D6 补钉后两条。
+
+test('D5 content 是族外类型（INT）：check false ⇒ migrate 抛显式错误（消息含 content 与文本/字符族）且列形状原样不动、零 DDL（five-e 可选 5 前半）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    // 注入族外类型：先把行值改成可转（严格模式下 longtext→INT 只过数字串），再 MODIFY 成 INT NULL。
+    // 取证边界：工单举例的 JSON 在本机 MariaDB 11.7 构不成「族外」——JSON 是 longtext 别名，
+    // INFORMATION_SCHEMA 报 COLUMN_TYPE=longtext（落在 CONTENT_WIDENABLE_TYPE_RE 族内）；
+    // 工单同句允许的 INT 才是真族外（实测：报 int(11)，normalize 后 int）。
+    await conn.execute(`UPDATE document_chunks SET content = '77'`);
+    await conn.execute('ALTER TABLE document_chunks MODIFY COLUMN content INT NULL');
+    const broken = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');
+    assert.equal(normalizeColumnType(broken.COLUMN_TYPE), 'int', '前置：content 已是 INT（族外类型）');
+    assert.equal(await step.check(conn), false, 'content 类型 int vs 规格 longtext ⇒ check 必须判 pending');
+
+    const sqlLog = [];
+    let migrateErr = null;
+    try {
+      await step.migrate(guardConnection(conn, sqlLog));
+    } catch (err) {
+      migrateErr = err;
+    }
+    assert.ok(migrateErr, '族外类型硬转 LONGTEXT 是语义强转：必须抛显式错误（判据 10，不硬转不假装完成）');
+    assert.match(migrateErr.message, /document_chunks\.content/, '错误消息必须点明 document_chunks.content');
+    assert.match(migrateErr.message, /文本\/字符族/, '错误消息必须点明「文本/字符族」判定语义');
+    assert.ok(
+      !sqlLog.some((sql) => /ADD COLUMN content|MODIFY COLUMN content/i.test(sql)),
+      `族外只报错不改列，不得偷发 content DDL，实际：${sqlLog.filter((s) => /content/i.test(s)).join(' | ')}`,
+    );
+    assert.deepEqual(
+      sqlLog.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `D5 标题写「零 DDL」：族外抛错前不该发任何 DDL，实际：${sqlLog.filter(isDdlSql).join(' | ')}`,
+    );
+    assertNoDestructiveSql(sqlLog, 'D5 族外显式失败');
+
+    const still = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');
+    assert.equal(normalizeColumnType(still.COLUMN_TYPE), 'int', '列类型必须仍是 int（显式失败 ≠ 偷转 LONGTEXT）');
+    assert.equal(still.IS_NULLABLE, 'YES', '可空性也没被动过');
+    assert.equal(await step.check(conn), false, '显式失败后状态不变，check 仍 pending');
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+test('D6 content 是 LONGTEXT NOT NULL（族内、仅可空性不符）：check false ⇒ migrate 发 MODIFY … LONGTEXT NULL ⇒ check true、数据不丢、二次零 DDL（five-e 可选 5 后半）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    // 注入：类型仍是 longtext（族内），只有可空性换成 NOT NULL（与 D1 同构，但落在 content 分支）。
+    await conn.execute('ALTER TABLE document_chunks MODIFY COLUMN content LONGTEXT NOT NULL');
+    const broken = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');
+    assert.equal(normalizeColumnType(broken.COLUMN_TYPE), 'longtext', '前置：类型仍 longtext（族内）');
+    assert.equal(broken.IS_NULLABLE, 'NO', '前置：NOT NULL 已注入');
+    assert.equal(await step.check(conn), false, '仅可空性不符 ⇒ check（hasColumnDefinition 核可空）必须判 pending');
+
+    const [rowsBefore] = await conn.execute('SELECT id, content FROM document_chunks ORDER BY id');
+
+    const sqlLog = [];
+    await step.migrate(guardConnection(conn, sqlLog));
+    assertNoDestructiveSql(sqlLog, 'D6 放宽 migrate');
+    const contentDdl = sqlLog.filter((s) => /MODIFY COLUMN content/i.test(s));
+    assert.equal(contentDdl.length, 1, `content 放宽必须恰好一条 MODIFY：${contentDdl.join(' | ')}`);
+    assert.match(contentDdl[0], /MODIFY COLUMN content LONGTEXT NULL/i, '族内仅可空性不符 ⇒ 必须发放宽 MODIFY（扩宽方向）');
+    assert.equal(await step.check(conn), true, '放宽后 check 必须 true');
+
+    const relaxed = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');
+    assert.equal(relaxed.COLUMN_TYPE, 'longtext', '列类型仍是 longtext');
+    assert.equal(relaxed.IS_NULLABLE, 'YES', '列必须变可空');
+
+    const [rowsAfter] = await conn.execute('SELECT id, content FROM document_chunks ORDER BY id');
+    assert.deepEqual(rowsAfter, rowsBefore, '放宽可空不许改写既有数据（两行正文逐字不变）');
+
+    const sqlLog2 = [];
+    await step.migrate(guardConnection(conn, sqlLog2));
+    assert.deepEqual(
+      sqlLog2.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `D6 修复后第二次 migrate 必须零 DDL，实际：${sqlLog2.filter(isDdlSql).join(' | ')}`,
     );
   } finally {
     if (conn) await conn.end().catch(() => {});
