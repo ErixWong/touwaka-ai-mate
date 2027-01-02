@@ -10,6 +10,16 @@
  *   M1  = fkRelationshipPresent 的 NO ACTION≡RESTRICT 归一回归（评审必修：init 建表原文
  *         fk_position_department 是 RESTRICT，#1326 清单规格是 NO ACTION，不归一则全新
  *         安装库上 widen #1326 永久 pending）
+ *   D1–D4 = issue #1332 five-d（copilot 对已合并 PR #1337 的 2 条必修）的连库回归：
+ *     D1 = 必修 1（前半）：from_line 列已存在但 NOT NULL（类型一致）⇒ check false ⇒
+ *          migrate 放宽为 NULL ⇒ check true，且数据不丢（旧实现按列名 hasColumn 跳过 ⇒ 永不收敛）。
+ *     D2 = 必修 1（判据 10「只许扩宽，收窄必须显式失败」）：from_line 是 BIGINT（类型不一致）
+ *          ⇒ migrate 抛显式错误（消息点明列名/现有类型/规格类型/收窄不许自动），列类型原样不动。
+ *     D3 = 必修 2：chunk_type 为 ENUM('paragraph','chunk','custom') NOT NULL 且有 'custom' 行
+ *          ⇒ 放宽可空必须保留现有 COLUMN_TYPE / COLUMN_COMMENT / 行数据（旧实现硬编码
+ *          ENUM('paragraph','chunk') + 硬编码注释：严格模式 Data truncated，非严格静默截断）。
+ *     D4 = 必修 1（后半）：content 列缺失 ⇒ migrate 走 ADD COLUMN … LONGTEXT NULL（旧实现
+ *          直接 MODIFY ⇒ Unknown column 'content'）。
  *
  * 断言按 **B‴ 的新行为**写（非破坏补齐：不 DROP TABLE / 不 DROP FK / 不开 FOREIGN_KEY_CHECKS=0、
  * 数据一行不丢、chunk_type 保留但改可空、缺什么补什么、幂等重跑零 DDL）。在旧实现（DROP+CREATE
@@ -450,6 +460,20 @@ async function columnsOf(conn, database, table) {
     type: normalizeColumnType(r.COLUMN_TYPE),
     nullable: r.IS_NULLABLE,
   }));
+}
+
+/** 列**原文**形状（COLUMN_TYPE / IS_NULLABLE / COLUMN_COMMENT 逐字、不归一）：D2 要钉
+ * 「列类型没被改动」（MariaDB 报 bigint(20)）、D3 要钉「ENUM 取值域与注释保留」，
+ * columnsOf 的归一副本会抹掉这两件事的判别力，这里走 INFORMATION_SCHEMA 原文。 */
+async function columnMeta(conn, database, table, column) {
+  const [rows] = await conn.execute(
+    `SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [database, table, column],
+  );
+  assert.equal(rows.length, 1, `列 ${table}.${column} 不在（fixture 没造出来？）`);
+  return rows[0];
 }
 
 async function indexDef(conn, database, table, indexName) {
@@ -1264,6 +1288,205 @@ test('M1 回归 NO ACTION≡RESTRICT：init 形状 fk_position_department（REST
     // 极性守卫：把这条 FK 整个拆掉 ⇒ check 必须转 false——证明上一条 true 不是「FK 不在也 true」的空转。
     await dropFkByColumnPair(conn, 'positions', 'department_id', 'M1 极性');
     assert.equal(await stepWiden.check(conn), false, 'FK 缺失（数据可满足）时 widen 仍必须判 pending');
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+// ==================== D1–D4（#1332 five-d：copilot 对已合并 PR #1337 的 2 条必修）====================
+// 必修 1：⑤ migrate 对 5 个新增列只按**列名**（hasColumn）判断 ⇒ 「列在但形状不符」（如 NOT NULL / BIGINT）
+//         时永不收敛、每次启动都失败；content 列缺失时又直接 MODIFY ⇒ Unknown column 'content'。
+// 判据 10：只许扩宽（可空性放宽），**类型收窄必须显式失败**，不许静默改窄/静默跳过。
+// 必修 2：chunk_type 的 MODIFY 硬编码 ENUM('paragraph','chunk') + 硬编码注释 ⇒ 宽 ENUM 库被收窄取值域
+//         （严格模式 Data truncated / 非严格静默截断）、注释被覆盖；修法是先读当前 COLUMN_TYPE/
+//         COLUMN_COMMENT 再原样拼 MODIFY，只放宽可空。D3 即 touwaka_verify1332g 的同类状态。
+
+/** 收敛基座：v1 fixture 先被 ⑤ 收敛一次，再注入**本用例唯一**的坏形状 ⇒ check false 恰有一个成因，
+ * 红红在对的位置、绿绿的恰是这一处修法（D1–D4 共用）。 */
+async function buildConvergedFixture(conn) {
+  await buildV1Fixture(conn);
+  const step = stepRebuildV2();
+  await step.migrate(conn);
+  assert.equal(await step.check(conn), true, '前置：v1 fixture 必须先收敛到 v2');
+  return step;
+}
+
+test('D1 from_line 存在但 NOT NULL（类型一致）：check false ⇒ migrate 放宽为 NULL ⇒ check true 且数据不改（five-d 必修 1 前半）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    // 注入：列在、类型仍 int、只有可空性不符（工单复现的「每次启动都失败」态）。
+    await conn.execute(`UPDATE document_chunks SET from_line = 7 WHERE id = 'chk_v1a'`);
+    await conn.execute(`UPDATE document_chunks SET from_line = 12 WHERE id = 'chk_v1b'`);
+    await conn.execute('ALTER TABLE document_chunks MODIFY COLUMN from_line INT NOT NULL');
+    const broken = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'from_line');
+    assert.equal(broken.IS_NULLABLE, 'NO', '前置：from_line 已改成 NOT NULL');
+    assert.equal(normalizeColumnType(broken.COLUMN_TYPE), 'int', '前置：类型仍 int（只差可空性）');
+
+    assert.equal(await step.check(conn), false, '类型一致但 NOT NULL ⇒ check（hasColumnDefinition 核可空性）必须判 pending');
+
+    const sqlLog = [];
+    await step.migrate(guardConnection(conn, sqlLog));
+    assertNoDestructiveSql(sqlLog, 'D1 放宽 migrate');
+    assert.ok(
+      sqlLog.some((sql) => /ALTER TABLE document_chunks MODIFY COLUMN from_line INT NULL/i.test(sql)),
+      `必须发 MODIFY（复用 col.add 完整列定义，扩宽方向），实际：${sqlLog.filter((s) => /document_chunks/.test(s) && !/^SELECT/i.test(s)).join(' | ')}`,
+    );
+    assert.equal(await step.check(conn), true, '放宽后 check 必须 true（旧实现按名 hasColumn 跳过 ⇒ 永远 false）');
+
+    const fixed = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'from_line');
+    assert.equal(fixed.IS_NULLABLE, 'YES', 'from_line 必须放宽为可空');
+    assert.equal(normalizeColumnType(fixed.COLUMN_TYPE), 'int', '只放宽可空，类型仍是 int');
+
+    // 数据不改：MODIFY 不许改写既有值
+    const [rows] = await conn.execute(
+      `SELECT id, from_line FROM document_chunks WHERE id IN ('chk_v1a','chk_v1b') ORDER BY id`,
+    );
+    assert.deepEqual(rows.map((r) => [r.id, Number(r.from_line)]), [['chk_v1a', 7], ['chk_v1b', 12]],
+      '放宽可空不许改写既有数据');
+
+    // 「定义达标才 continue」不许破收敛态零 DDL（T1 同口径）
+    const sqlLog2 = [];
+    await step.migrate(guardConnection(conn, sqlLog2));
+    assert.deepEqual(
+      sqlLog2.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `D1 修复后第二次 migrate 必须零 DDL，实际：${sqlLog2.filter(isDdlSql).join(' | ')}`,
+    );
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+test('D2 from_line 是 BIGINT（类型不一致）：check false ⇒ migrate 抛显式错误（消息含列名/现有类型/规格类型/收窄语义）且列类型不动（five-d 必修 1 · 判据 10）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    await conn.execute('ALTER TABLE document_chunks MODIFY COLUMN from_line BIGINT NULL');
+    assert.equal((await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'from_line')).COLUMN_TYPE, 'bigint(20)',
+      '前置：MariaDB 11.7 对 BIGINT 列报 bigint(20)（与规格 int 类型不一致）');
+    assert.equal(await step.check(conn), false, '类型 bigint vs 规格 int ⇒ check 必须判 pending');
+
+    const sqlLog = [];
+    let migrateErr = null;
+    try {
+      await step.migrate(guardConnection(conn, sqlLog));
+    } catch (err) {
+      migrateErr = err;
+    }
+    assert.ok(migrateErr, 'bigint→int 是收窄方向：必须抛显式错误（旧实现静默跳过 ⇒ 永久 pending，正是本单复现的故障）');
+    assert.match(migrateErr.message, /document_chunks\.from_line/, '错误消息必须点明 document_chunks.<列名>');
+    assert.match(migrateErr.message, /bigint/, '错误消息必须点明现有类型');
+    assert.match(migrateErr.message, /\bint\b/, '错误消息必须点明规格类型');
+    assert.match(migrateErr.message, /收窄/, '错误消息必须点明收窄不允许自动改');
+    assert.ok(
+      !sqlLog.some((sql) => /MODIFY COLUMN from_line/i.test(sql)),
+      '不得偷发 MODIFY 改窄列（收窄只报错不改列）',
+    );
+
+    assert.equal((await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'from_line')).COLUMN_TYPE, 'bigint(20)',
+      '列类型必须仍是 bigint(20)（显式失败 ≠ 偷改成 int）');
+    assert.equal(await step.check(conn), false, '显式失败后状态不变，check 仍 pending（不许假装完成）');
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+test('D3 chunk_type 宽 ENUM NOT NULL 且有 custom 行：check false ⇒ migrate 放宽可空后 COLUMN_TYPE/注释/行数据全保留（five-d 必修 2）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    // 注入：取值域更宽（多 custom）+ NOT NULL + 注释被换成「自定义类型」——touwaka_verify1332g 的同类形状。
+    await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN chunk_type ENUM('paragraph','chunk','custom') NOT NULL COMMENT '自定义类型'");
+    await conn.execute(
+      `INSERT INTO document_chunks (id, revision_id, chunk_type, content, seq)
+       VALUES ('chk_wide','rev_v1a','custom','宽枚举 custom 行', 903)`,
+    );
+    const broken = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'chunk_type');
+    assert.equal(broken.COLUMN_TYPE, "enum('paragraph','chunk','custom')", '前置：宽 ENUM 已注入');
+    assert.equal(broken.IS_NULLABLE, 'NO', '前置：NOT NULL 已注入');
+    assert.equal(broken.COLUMN_COMMENT, '自定义类型', '前置：库内注释已换（规格不核注释，check 只因可空性 false）');
+
+    assert.equal(await step.check(conn), false, 'chunk_type NOT NULL ⇒ check（DOC_REBUILD_CHUNK_TYPE_RELAX 只核可空）必须判 pending');
+
+    const sqlLog = [];
+    await step.migrate(guardConnection(conn, sqlLog)); // 旧实现在此抛 Data truncated（硬编码 ENUM 收窄掉 custom）
+    assertNoDestructiveSql(sqlLog, 'D3 放宽 migrate');
+    assert.ok(
+      sqlLog.some((sql) => /MODIFY COLUMN chunk_type enum\('paragraph','chunk','custom'\) NULL DEFAULT NULL/i.test(sql)),
+      `MODIFY 必须原样复用当前 COLUMN_TYPE（不许硬编码 ENUM('paragraph','chunk')），实际：${sqlLog.filter((s) => /chunk_type/.test(s)).join(' | ')}`,
+    );
+    assert.equal(await step.check(conn), true, '放宽可空后 check 必须 true');
+
+    const relaxed = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'chunk_type');
+    assert.equal(relaxed.IS_NULLABLE, 'YES', '可空已放宽');
+    assert.equal(relaxed.COLUMN_TYPE, "enum('paragraph','chunk','custom')", 'ENUM 取值域必须原样保留（custom 没被抹掉）');
+    assert.equal(relaxed.COLUMN_COMMENT, '自定义类型', '列注释必须保留（不许被硬编码注释覆盖）');
+
+    const [rows] = await conn.execute(`SELECT id, chunk_type FROM document_chunks WHERE id = 'chk_wide'`);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].chunk_type, 'custom', '既有 custom 行不许被截断/改写');
+  } finally {
+    if (conn) await conn.end().catch(() => {});
+    await dropIsolatedDb(root, FIXTURE_DB);
+    await root.end().catch(() => {});
+  }
+});
+
+test('D4 content 列缺失：check false ⇒ migrate 走 ADD COLUMN … LONGTEXT NULL（不是 MODIFY）⇒ check true（five-d 必修 1 后半）', { skip: SKIP }, async () => {
+  const root = await openRoot();
+  let conn = null;
+  try {
+    await recreateIsolatedDb(root, FIXTURE_DB);
+    conn = await openDrillDb(FIXTURE_DB);
+    const step = await buildConvergedFixture(conn);
+
+    await conn.execute('ALTER TABLE document_chunks DROP COLUMN content');
+    assert.equal(
+      await scalar(conn, 'SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?', [FIXTURE_DB, 'document_chunks', 'content']),
+      0, '前置：content 列已删（工单里的「另一半」：列不存在时旧实现直接 MODIFY ⇒ Unknown column）',
+    );
+    assert.equal(await step.check(conn), false, 'content 缺失 ⇒ check（hasColumnDefinition 列不在即 false）必须判 pending');
+
+    const sqlLog = [];
+    await step.migrate(guardConnection(conn, sqlLog)); // 旧实现在此抛 Unknown column 'content'
+    assertNoDestructiveSql(sqlLog, 'D4 补列 migrate');
+    const contentDdl = sqlLog.filter((s) => /ADD COLUMN content|MODIFY COLUMN content/i.test(s));
+    assert.equal(contentDdl.length, 1, `content 补齐必须恰好一条 DDL：${contentDdl.join(' | ')}`);
+    assert.match(contentDdl[0], /ADD COLUMN content LONGTEXT NULL/i, '列缺失必须走 ADD（对不存在的列 MODIFY 即 Unknown column）');
+    assert.equal(await step.check(conn), true, '补齐后 check 必须 true');
+
+    const meta = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');
+    assert.equal(meta.COLUMN_TYPE, 'longtext', '补出的列必须 LONGTEXT');
+    assert.equal(meta.IS_NULLABLE, 'YES', '补出的列必须可空');
+    assert.equal(meta.COLUMN_COMMENT, '分块内容', '补列注释 = v2 建表原文（col.add 同款）');
+    assert.equal(await scalar(conn, 'SELECT COUNT(*) FROM document_chunks'), 2, '补列不许动数据行');
+
+    const sqlLog2 = [];
+    await step.migrate(guardConnection(conn, sqlLog2));
+    assert.deepEqual(
+      sqlLog2.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `D4 修复后第二次 migrate 必须零 DDL，实际：${sqlLog2.filter(isDdlSql).join(' | ')}`,
+    );
   } finally {
     if (conn) await conn.end().catch(() => {});
     await dropIsolatedDb(root, FIXTURE_DB);

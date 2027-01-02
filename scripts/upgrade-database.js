@@ -489,6 +489,13 @@ const DOC_REBUILD_CHUNK_COLUMNS = Object.freeze([
 const DOC_REBUILD_CHUNK_CONTENT = Object.freeze({ name: 'content', type: 'longtext', nullable: true });
 
 /**
+ * `content` 允许自动 MODIFY 成 LONGTEXT 的**文本/字符族**（#1332 five-d 必修 1 后半）：族内
+ * 转 LONGTEXT 是单向扩宽；族外类型（json/int/enum…）硬转 LONGTEXT 是语义收窄/强转，
+ * 必须显式失败（判据 10：只许扩宽）。只拿来判 normalizeColumnType 归一后的小写串。
+ */
+const CONTENT_WIDENABLE_TYPE_RE = /^(?:tinytext|text|mediumtext|longtext|char|varchar)(?:\(|$)/;
+
+/**
  * legacy `chunk_type` 的**保留条件**：不 DROP（写入路径 lib/document-chunk-service.js 与
  * lib/document-revision.service.js 的 DocumentChunk.create 不带该列，STRICT_TRANS_TABLES 下
  * NOT NULL 无默认值会报 Field 'chunk_type' doesn't have a default value），但必须可空。
@@ -3667,30 +3674,80 @@ const MIGRATIONS = [
       // 2) document_chunks 补齐（本步骤不建该表：owner 是 'document_chunks table create'，
       //    表不在就没有补齐对象，留给那个步骤）。
       if (await hasTable(conn, 'document_chunks')) {
+        // #1332 five-d 必修 1：5 列按「**定义达标才 continue**」（与 check 的 hasColumnDefinition
+        // 同一谓词，收敛态零 DDL 不破；旧版按列名 hasColumn 判「列在就跳过」，对
+        // 「列在但形状不符」（如 MODIFY 成 NOT NULL）永不收敛：check 永远 false，migrate 后
+        // 自检每次启动都失败）。分流：
+        //   · 列不存在 ⇒ ADD COLUMN（规格片段原文，照旧）；
+        //   · 列在、类型一致、只有可空性不符（5 列规格全是 NULL，故必是放宽方向）
+        //     ⇒ MODIFY COLUMN <col.add>（col.add 本就是完整列定义，直接复用）；
+        //   · 列在、类型不一致 ⇒ 显式报错（判据 10：收窄不许自动改，也不许静默跳过），
+        //     不偷改窄、不假装完成。
         for (const col of DOC_REBUILD_CHUNK_COLUMNS) {
-          if (await hasColumn(conn, 'document_chunks', col.name)) continue;
-          await conn.execute(`ALTER TABLE document_chunks ADD COLUMN ${col.add}`);
-          console.log(`  ✓ Added document_chunks.${col.name} (legacy v1 shape → V2)`);
+          if (await hasColumnDefinition(conn, 'document_chunks', col)) continue;
+          if (!(await hasColumn(conn, 'document_chunks', col.name))) {
+            await conn.execute(`ALTER TABLE document_chunks ADD COLUMN ${col.add}`);
+            console.log(`  ✓ Added document_chunks.${col.name} (legacy v1 shape → V2)`);
+            continue;
+          }
+          const currentType = normalizeColumnType(await getColumnType(conn, 'document_chunks', col.name));
+          if (currentType !== normalizeColumnType(col.type)) {
+            throw new Error(
+              `document_chunks.${col.name} 形状不符：现有类型 ${currentType}，规格类型 ${normalizeColumnType(col.type)}；` +
+              '类型收窄/变更不允许自动 MODIFY（判据 10：只许扩宽，收窄必须显式失败），请人工核实后处理',
+            );
+          }
+          await conn.execute(`ALTER TABLE document_chunks MODIFY COLUMN ${col.add}`);
+          console.log(`  ✓ Relaxed document_chunks.${col.name} to spec shape (type kept, nullability widened)`);
         }
 
-        // content TEXT → LONGTEXT：只扩宽（不收窄方向由规格比较保证：达标就不动）。
-        // 整表重建，打行数/耗时（方案 B‴ 验收 10）。
+        // content → LONGTEXT（#1332 five-d 必修 1 后半）：列缺失 ⇒ ADD（旧版直接 MODIFY，
+        // 列不在时 Unknown column 'content' 直接抱错）；列在但定义不达标 ⇒ 仅当现类型属
+        // 文本/字符族（CONTENT_WIDENABLE_TYPE_RE）才 MODIFY 成 LONGTEXT NULL（扩宽方向），
+        // 族外类型显式失败（不收窄/不硬转）。整表重建，打行数/耗时（方案 B‴ 验收 10）。
         if (!(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_CONTENT))) {
           const [rows] = await conn.execute('SELECT COUNT(*) AS row_count FROM document_chunks');
           const rowCount = Number(rows[0].row_count);
           const t0 = Date.now();
-          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN content LONGTEXT NULL COMMENT '分块内容'");
-          console.log(`  ✓ Widened document_chunks.content to LONGTEXT (${rowCount} rows, ${Date.now() - t0}ms)`);
+          if (await hasColumn(conn, 'document_chunks', 'content')) {
+            const currentType = normalizeColumnType(await getColumnType(conn, 'document_chunks', 'content'));
+            if (!CONTENT_WIDENABLE_TYPE_RE.test(currentType)) {
+              throw new Error(
+                `document_chunks.content 形状不符：现有类型 ${currentType} 不属于文本/字符族` +
+                '（tinytext|text|mediumtext|longtext|char|varchar），不允许自动转成 LONGTEXT（不收窄/不硬转），请人工核实后处理',
+              );
+            }
+            await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN content LONGTEXT NULL COMMENT '分块内容'");
+            console.log(`  ✓ Widened document_chunks.content to LONGTEXT (${rowCount} rows, ${Date.now() - t0}ms)`);
+          } else {
+            await conn.execute("ALTER TABLE document_chunks ADD COLUMN content LONGTEXT NULL COMMENT '分块内容'");
+            console.log(`  ✓ Added document_chunks.content as LONGTEXT (missing column, ${rowCount} rows, ${Date.now() - t0}ms)`);
+          }
         }
 
         // chunk_type 只放宽可空，不 DROP（见 DOC_REBUILD_CHUNK_TYPE_RELAX 注释）。
-        // MODIFY 必须连带原 COMMENT（#1332 five 评审可选 6：v1 建表原文带「分段类型(两层结构)」，
-        // 不带的话放宽一次就把注释弄丢）；规格表 DOC_REBUILD_CHUNK_TYPE_RELAX 仍只核可空性，
-        // 不会因为注释差异造 pending。
+        // #1332 five-d 必修 2：MODIFY 必须**保留现有 COLUMN_TYPE 与 COLUMN_COMMENT**（先从
+        // INFORMATION_SCHEMA 读再原样拼）：旧版硬编码 ENUM('paragraph','chunk') 会把宽枚举库
+        // （如带 custom 取值）的取值域收窄（严格模式 Data truncated / 非严格静默截断改数据），
+        // 硬编码注释也会覆盖库内真实注释。只放宽可空、不碰 ENUM 取值域、不覆盖注释；
+        // 注释单引号按 SQL 标准 '' 转义，注释为空就不带 COMMENT 子句。规格表
+        // DOC_REBUILD_CHUNK_TYPE_RELAX 仍只核可空性，不会因为注释/ENUM 取值差异造 pending。
         if (await hasColumn(conn, 'document_chunks', 'chunk_type')
           && !(await hasColumnDefinition(conn, 'document_chunks', DOC_REBUILD_CHUNK_TYPE_RELAX))) {
-          await conn.execute("ALTER TABLE document_chunks MODIFY COLUMN chunk_type ENUM('paragraph','chunk') NULL DEFAULT NULL COMMENT '分段类型(两层结构)'");
-          console.log('  ✓ Relaxed document_chunks.chunk_type to NULL (kept, not dropped; DocumentChunk.create 不带该列)');
+          const [metaRows] = await conn.execute(
+            `SELECT COLUMN_TYPE, COLUMN_COMMENT FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'document_chunks' AND COLUMN_NAME = 'chunk_type'`,
+            [DB_CONFIG.database],
+          );
+          const current = metaRows[0];
+          if (current) {
+            const comment = String(current.COLUMN_COMMENT ?? '');
+            const commentSql = comment ? ` COMMENT '${comment.replace(/'/g, "''")}'` : '';
+            await conn.execute(
+              `ALTER TABLE document_chunks MODIFY COLUMN chunk_type ${current.COLUMN_TYPE} NULL DEFAULT NULL${commentSql}`,
+            );
+            console.log('  ✓ Relaxed document_chunks.chunk_type to NULL (kept, not dropped; COLUMN_TYPE/COMMENT kept verbatim; DocumentChunk.create 不带该列)');
+          }
         }
 
         // 3) 缺索引补索引；同名但定义不对（非唯一冒充唯一 / 列不对）先按名拆再重建。
