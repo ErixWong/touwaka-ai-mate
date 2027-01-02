@@ -308,6 +308,13 @@ test('S1 表不存在：两条新步骤 check 判「已做过」（migrate 无�
     assert.equal(await STEP_EMBEDDING_WIDEN.check(conn), true,
       'kb_paragraphs 表不在时 check 必须判已做过');
 
+    // #1332 five-e 可选 3：绕过 check **直接调 migrate** 也必须不炸（修前 embedding 步骤
+    // 无脑发 ALTER ⇒ Table doesn't exist；doc_tags 步骤同形态对称）。
+    const log0 = [];
+    await STEP_DOC_TAGS_RENAME.migrate(guardConnection(conn, log0));
+    await STEP_EMBEDDING_WIDEN.migrate(guardConnection(conn, log0));
+    assert.deepEqual(log0.filter(isDdl), [], '空库上直接调 migrate 必须零 DDL（⏭️ 跳过而非炸）');
+
     // 半途态：表在但列缺失 ⇒ embedding 步骤同样判已做过（没有可改的列）。
     await conn.execute(`CREATE TABLE kb_paragraphs (
       id VARCHAR(32) PRIMARY KEY,
@@ -315,6 +322,10 @@ test('S1 表不存在：两条新步骤 check 判「已做过」（migrate 无�
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
     assert.equal(await STEP_EMBEDDING_WIDEN.check(conn), true,
       'kb_paragraphs 存在但没有 embedding 列时 check 必须判已做过');
+    // 同上：列不在的直接调 migrate 也必须 ⏭️ 跳过而非 Unknown column/炸。
+    const log1 = [];
+    await STEP_EMBEDDING_WIDEN.migrate(guardConnection(conn, log1));
+    assert.deepEqual(log1.filter(isDdl), [], 'embedding 列不在时直接调 migrate 必须零 DDL');
     // 真跑一轮：两步都必须 Skipped 且零 DDL（check true ⇒ runMigrationSteps 不会进 migrate）。
     const log = [];
     const results = await runMigrationSteps(guardConnection(conn, log), {

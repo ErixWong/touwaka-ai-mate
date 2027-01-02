@@ -2353,6 +2353,17 @@ const MIGRATIONS = [
       return normalizeColumnType(columnType) === 'vector(1536)';
     },
     migrate: async (conn) => {
+      // #1332 five-e 可选 3：正常路径 check 已挡（表/列不在 ⇒ 判已做过），这两道守卫只防
+      // **直接调 step.migrate(conn)** 时撞 Table/Column doesn't exist，与紧邻的
+      // `doc_tags.org_id rename…` 的 hasTable 守卫写法对称。
+      if (!await hasTable(conn, 'kb_paragraphs')) {
+        console.log('  ⏭️  Skipping kb_paragraphs embedding widen: table does not exist');
+        return;
+      }
+      if (!await hasColumn(conn, 'kb_paragraphs', 'embedding')) {
+        console.log('  ⏭️  Skipping kb_paragraphs embedding widen: column does not exist');
+        return;
+      }
       await conn.execute(`
         ALTER TABLE kb_paragraphs
         MODIFY COLUMN embedding VECTOR(1536) COMMENT '向量（只有知识点才向量化）'
