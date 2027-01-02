@@ -433,6 +433,19 @@ function makeDocRebuildStub(state) {
         state.columns.document_chunks.chunk_type = { type: m[1].toLowerCase(), nullable: true, comment: m[2] ?? '' };
         return [[]];
       }
+      // #1332 five-e 可选 2：5 列循环的「类型一致仅可空性不符 ⇒ MODIFY 放宽」分支。
+      // 实现发 `ALTER TABLE document_chunks MODIFY COLUMN ${col.add}`（col.add = 完整列定义，自带
+      // COMMENT）；此前桩会把它落到「未预期的 SQL」抛错 ⇒ 桩与实现不同步。按语句回写
+      // type（小写）/nullable/comment，与实现同源。
+      const modCol = text.match(/^ALTER TABLE document_chunks MODIFY COLUMN (\w+) ([A-Za-z]+(?:\(\d+\))?) (NULL|NOT NULL)(?: COMMENT '(.*)')?$/);
+      if (modCol) {
+        state.columns.document_chunks[modCol[1]] = {
+          type: modCol[2].toLowerCase(),
+          nullable: modCol[3] === 'NULL',
+          comment: modCol[4] ?? '',
+        };
+        return [[]];
+      }
       const dropIdx = text.match(/^ALTER TABLE document_chunks DROP INDEX `(\w+)`/);
       if (dropIdx) {
         destructive.push(text);
@@ -612,6 +625,33 @@ test('⑤ B‴ migrate 桩：v1 legacy 形状一次收敛；全程零 DROP / 零
     const ddl2 = conn.calls.filter((c) => !/^SELECT/.test(c));
     assert.deepEqual(ddl2.filter((c) => !/^CREATE TABLE IF NOT EXISTS/.test(c)), [], `二次 migrate 不得再发结构变更：${ddl2.join(' | ')}`);
     assert.equal(await STEP_REBUILD_V2.check(conn), true);
+  } finally {
+    console.log = originalLog;
+  }
+});
+
+test('⑤ B‴ 桩 MODIFY 分支：legacy 库 from_line 在且 int NOT NULL ⇒ migrate 走 MODIFY 放宽（不是 ADD），桩回写后收敛（#1332 five-e 可选 2）', async () => {
+  const state = docRebuildLegacyV1State();
+  // 注入半途态（D1 的桩同构）：列在、类型仍是 int、只有可空性不符。
+  state.columns.document_chunks.from_line = { type: 'int', nullable: false, comment: '起始行号' };
+  const conn = makeDocRebuildStub(state);
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await STEP_REBUILD_V2.check(conn), false, 'from_line NOT NULL（类型一致、仅可空性不符）必须判 pending');
+    // 桩若没同步实现的新 MODIFY 分支，这里会直接撞「未预期的 SQL」抛错。
+    await STEP_REBUILD_V2.migrate(conn);
+    const ddl = conn.calls.filter((c) => !/^SELECT/.test(c));
+    assert.ok(
+      ddl.some((c) => /^ALTER TABLE document_chunks MODIFY COLUMN from_line INT NULL COMMENT '起始行号'$/.test(c)),
+      `列在、仅可空性不符 ⇒ 必须复用 col.add 发 MODIFY 放宽，实际：${ddl.join(' | ')}`,
+    );
+    assert.ok(!ddl.some((c) => /ADD COLUMN from_line/.test(c)), '列已在 ⇒ 不得再发 ADD COLUMN from_line');
+    const relaxed = conn.state.columns.document_chunks.from_line;
+    assert.equal(relaxed.type, 'int', '类型原样保留（按语句回写）');
+    assert.equal(relaxed.nullable, true, '可空性按语句放宽');
+    assert.equal(relaxed.comment, '起始行号', '语句里带的 COMMENT 一并回写（与实现一致）');
+    assert.equal(await STEP_REBUILD_V2.check(conn), true, '放宽后整步必须收敛');
   } finally {
     console.log = originalLog;
   }
