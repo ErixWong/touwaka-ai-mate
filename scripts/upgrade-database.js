@@ -5167,6 +5167,21 @@ const MIGRATIONS = [
     }
   },
 
+  // ==================== #1343：fs 技能下线（能力已提升为内置工具） ====================
+  {
+    name: 'retire fs skill (moved to builtin tools)',
+    check: async (conn) => {
+      const [rows] = await conn.execute(
+        "SELECT 1 FROM skills WHERE id = 'mnbryh3fndf2lmerp216' AND is_active = 1"
+      );
+      return rows.length === 0;   // 行不存在 = 无事可做，也算完成（否则新装库永不收敛）
+    },
+    migrate: async (conn) => {
+      await conn.execute(
+        "UPDATE skills SET is_active = 0, disable_model_invocation = 1 WHERE id = 'mnbryh3fndf2lmerp216'"
+      );
+    },
+  },
 ];
 
 /**

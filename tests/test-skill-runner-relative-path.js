@@ -16,7 +16,51 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const SKILL_RUNNER = path.join(__dirname, '..', 'lib', 'skill-runner.js');
-const SKILL_PATH = path.join(__dirname, '..', 'data', 'skills', 'fs');
+
+// #1343：fs 技能已下线（能力已提升为内置工具，data/skills/fs 已删除）。
+// 本测试要验的是 skill-runner 层“相对路径按 WORKING_DIRECTORY 解析 + 越权拦截”，
+// 所以运行时在 tempRoot 下写一个最小桩技能：只实现 write_file 与 action，
+// 并且必须走 skill-runner 注入的受限 require('fs')（不绕过沙箱）。
+const FS_STUB_SKILL_CODE = `
+const fs = require('fs');
+const path = require('path');
+
+async function execute(toolName, params) {
+  switch (toolName) {
+    case 'write_file': {
+      const { path: filePath, content = '' } = params;
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, content, 'utf-8');
+      return {
+        success: true,
+        path: filePath,
+        bytesWritten: Buffer.byteLength(content, 'utf-8'),
+      };
+    }
+    case 'action': {
+      const { operation, source, destination } = params;
+      if (operation === 'delete') {
+        const target = params.path || source;
+        fs.rmSync(target, { recursive: true, force: true });
+        return { success: true, operation };
+      }
+      if (operation === 'move') {
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.renameSync(source, destination);
+        return { success: true, operation };
+      }
+      throw new Error('Unsupported operation: ' + operation);
+    }
+    default:
+      throw new Error('Unknown tool: ' + toolName);
+  }
+}
+
+module.exports = { execute };
+`;
+
+// 桩技能目录在 main() 里创建（需要 tempRoot），创建后由 runFsTool 使用。
+let fsStubSkillPath = null;
 
 const FS_PROMISES_SKILL_CODE = `
 const fs = require('fs');
@@ -110,7 +154,7 @@ function runSkillTool(skillId, skillPath, toolName, params, envOverrides = {}) {
 }
 
 function runFsTool(toolName, params, envOverrides = {}) {
-  return runSkillTool('fs', SKILL_PATH, toolName, params, envOverrides);
+  return runSkillTool('fs', fsStubSkillPath, toolName, params, envOverrides);
 }
 
 async function main() {
@@ -118,10 +162,13 @@ async function main() {
   const dataBasePath = path.join(tempRoot, 'data');
   const workDir = path.join(dataBasePath, 'work', 'user-1', 'task-1');
   const promisesSkillPath = path.join(tempRoot, 'skills', 'fs-promises-skill');
+  fsStubSkillPath = path.join(tempRoot, 'skills', 'fs-stub-skill');
 
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(promisesSkillPath, { recursive: true });
   fs.writeFileSync(path.join(promisesSkillPath, 'index.js'), FS_PROMISES_SKILL_CODE, 'utf-8');
+  fs.mkdirSync(fsStubSkillPath, { recursive: true });
+  fs.writeFileSync(path.join(fsStubSkillPath, 'index.js'), FS_STUB_SKILL_CODE, 'utf-8');
 
   const baseEnv = {
     DATA_BASE_PATH: dataBasePath,

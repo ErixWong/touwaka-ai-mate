@@ -53,7 +53,7 @@
 | `kb-search` | 知识库搜索 | 查询知识库内容、搜索专业知识 | `kb-search__search`, `kb-search__global_search` |
 | `docx` | Word 文档处理 | 创建或编辑 .docx 文件 | `docx__create`, `docx__read` |
 | `pdf` | PDF 处理 | 读取或转换 PDF 文件 | `pdf__read`, `pdf__to_images` |
-| `fs` | 文件操作 | 文件系统操作、文件信息查询 | `fs__info`, `fs__read_file` |
+| `fs` | 文件操作 | 文件系统操作、文件信息查询 | `info`, `read_file` |
 
 ### 使用建议
 
