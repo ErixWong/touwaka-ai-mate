@@ -700,6 +700,12 @@ test('⑤ B‴ 静态守卫：check/migrate 共用规格常量，旧机制归零
   }
   assert.ok(migrateSrc.includes('DOC_REBUILD_FKS') && migrateSrc.includes('ensureFkRelationship'), 'migrate 必须走同一份目标清单 + 公共补齐原语');
 
+  // #1332 five-e 可选 1：chunk_type 的 MODIFY 不得退回硬编码取值域/硬编码注释（five-d 必修 2 的
+  // bug 源头）。抓这个 bug 的连库用例（D3，upgrade-doc-rebuild-v2）平时全 skip（DB_NAME 不在
+  // 演练库白名单），静态守卫才是常驻护栏。
+  assert.ok(!/ENUM\('paragraph',\s*'chunk'\)/i.test(migrateSrc), '⑤ migrate 不得再硬编码 chunk_type 的 ENUM 取值域（#1332 five-d 必修 2）');
+  assert.ok(!/COMMENT '分段类型/.test(migrateSrc), '⑤ migrate 不得硬编码 chunk_type 注释（#1332 five-d 必修 2）');
+
   // 单一 DDL 来源：两张表在 create 步骤与 ⑤ 引用同一份常量
   const outlinesCreate = findStep('document_outlines table create').migrate.toString();
   const runsCreate = findStep('doc_process_runs table create').migrate.toString();

@@ -3822,7 +3822,7 @@ const MIGRATIONS = [
 
         // chunk_type 只放宽可空，不 DROP（见 DOC_REBUILD_CHUNK_TYPE_RELAX 注释）。
         // #1332 five-d 必修 2：MODIFY 必须**保留现有 COLUMN_TYPE 与 COLUMN_COMMENT**（先从
-        // INFORMATION_SCHEMA 读再原样拼）：旧版硬编码 ENUM('paragraph','chunk') 会把宽枚举库
+        // INFORMATION_SCHEMA 读再原样拼）：旧版硬编码取值域（paragraph/chunk 两值）会把宽枚举库
         // （如带 custom 取值）的取值域收窄（严格模式 Data truncated / 非严格静默截断改数据），
         // 硬编码注释也会覆盖库内真实注释。只放宽可空、不碰 ENUM 取值域、不覆盖注释；
         // 注释单引号按 SQL 标准 '' 转义，注释为空就不带 COMMENT 子句。规格表
