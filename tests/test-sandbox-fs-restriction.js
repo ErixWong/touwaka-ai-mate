@@ -1,121 +1,25 @@
 /**
  * 测试沙箱 fs 模块路径限制
- * 
+ *
+ * 实现来自 lib/sandbox-fs.js（唯一实现，issue #1342 起不再复制粘贴）
+ *
  * 运行方式：node tests/test-sandbox-fs-restriction.js
  */
 
-import vm from 'vm';
 import fs from 'fs';
 import fsPromises from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createRestrictedFs } from '../lib/sandbox-fs.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// 从 skill-runner.js 复制的函数
-const FS_PATH_METHODS = new Set([
-  'readFileSync', 'readFileSync', 'openSync', 'open', 'fstatSync', 'fstat',
-  'readFile', 'read', 'readdir', 'readdirSync',
-  'writeFileSync', 'writeFile', 'appendFileSync', 'appendFile',
-  'mkdirSync', 'mkdir', 'rmdirSync', 'rmdir', 'mkdtempSync', 'mkdtemp',
-  'rmSync', 'rm', 'unlinkSync', 'unlink',
-  'statSync', 'stat', 'lstatSync', 'lstat', 'existsSync', 'exists', 'accessSync', 'access',
-  'renameSync', 'rename', 'copyFileSync', 'copyFile', 'truncateSync', 'truncate',
-  'symlinkSync', 'symlink', 'readlinkSync', 'readlink', 'linkSync', 'link',
-  'watch', 'watchFile', 'unwatchFile',
-  'createReadStream', 'createWriteStream',
-]);
-
-const FS_PROMISES_PATH_METHODS = new Set([
-  'readFile', 'writeFile', 'appendFile', 'readdir', 'mkdir', 'rmdir', 'rm',
-  'stat', 'lstat', 'access', 'open', 'rename', 'copyFile', 'link', 'unlink',
-  'symlink', 'readlink', 'truncate', 'mkdtemp', 'watch',
-]);
-
-function createRestrictedFsPromises(allowedPaths, originalPromises, baseCwd) {
-  const checkPath = (filePath) => resolveSandboxPath(filePath, allowedPaths, baseCwd);
-
-  return new Proxy(originalPromises, {
-    get(target, prop) {
-      const originalValue = target[prop];
-
-      if (FS_PROMISES_PATH_METHODS.has(prop) && typeof originalValue === 'function') {
-        return function(...args) {
-          if (args.length > 0 && args[0] !== undefined && args[0] !== null) {
-            args[0] = checkPath(args[0]);
-          }
-
-          if (['rename', 'copyFile', 'link'].includes(prop) && args.length > 1) {
-            args[1] = checkPath(args[1]);
-          }
-
-          return originalValue.apply(target, args);
-        };
-      }
-
-      return originalValue;
-    }
-  });
-}
-
-function resolveSandboxPath(filePath, allowedPaths, baseCwd) {
-  const pathStr = Buffer.isBuffer(filePath) ? filePath.toString('utf8') : String(filePath);
-  const absolutePath = path.isAbsolute(pathStr)
-    ? path.resolve(pathStr)
-    : path.resolve(baseCwd, pathStr);
-
-  const isAllowed = allowedPaths.some(allowedPath => {
-    const normalizedAllowed = path.resolve(allowedPath);
-    return absolutePath.startsWith(normalizedAllowed + path.sep) ||
-           absolutePath === normalizedAllowed;
-  });
-
-  if (!isAllowed) {
-    throw new Error(
-      `Path not allowed in sandbox: ${absolutePath}\n` +
-      `Allowed paths: ${allowedPaths.map(p => path.resolve(p)).join(', ')}`
-    );
-  }
-
-  return absolutePath;
-}
-
-function createRestrictedFs(allowedPaths, baseCwd) {
-  const checkPath = (filePath) => resolveSandboxPath(filePath, allowedPaths, baseCwd);
-
-  return new Proxy(fs, {
-    get(target, prop) {
-      if (prop === 'promises') {
-        return createRestrictedFsPromises(allowedPaths, target.promises, baseCwd);
-      }
-
-      const originalValue = target[prop];
-      
-      if (FS_PATH_METHODS.has(prop) && typeof originalValue === 'function') {
-        return function(...args) {
-          if (args.length > 0 && args[0] !== undefined && args[0] !== null) {
-            args[0] = checkPath(args[0]);
-          }
-          
-          if (['rename', 'renameSync', 'copyFile', 'copyFileSync', 'link', 'linkSync'].includes(prop) && args.length > 1) {
-            args[1] = checkPath(args[1]);
-          }
-          
-          return originalValue.apply(target, args);
-        };
-      }
-      
-      return originalValue;
-    }
-  });
-}
 
 // 测试用例
 async function runTests() {
   const testDataDir = path.join(__dirname, 'test-sandbox-data');
   const outsideDir = path.join(__dirname, 'outside-sandbox');
-  
+
   // 创建测试目录
   if (!fs.existsSync(testDataDir)) {
     fs.mkdirSync(testDataDir, { recursive: true });
@@ -123,27 +27,27 @@ async function runTests() {
   if (!fs.existsSync(outsideDir)) {
     fs.mkdirSync(outsideDir, { recursive: true });
   }
-  
+
   // 创建测试文件
   const allowedFile = path.join(testDataDir, 'allowed.txt');
   const disallowedFile = path.join(outsideDir, 'disallowed.txt');
-  
+
   fs.writeFileSync(allowedFile, 'This file is in allowed path', 'utf-8');
   fs.writeFileSync(disallowedFile, 'This file is outside allowed path', 'utf-8');
-  
+
   // 创建受限 fs
   const restrictedFs = createRestrictedFs([testDataDir], testDataDir);
-  
+
   console.log('='.repeat(60));
   console.log('沙箱 fs 路径限制测试');
   console.log('='.repeat(60));
   console.log(`允许的路径: ${testDataDir}`);
   console.log(`禁止的路径: ${outsideDir}`);
   console.log('');
-  
+
   let passed = 0;
   let failed = 0;
-  
+
   // 测试 1: 允许读取允许路径内的文件
   try {
     const content = restrictedFs.readFileSync(allowedFile, 'utf-8');
@@ -153,7 +57,7 @@ async function runTests() {
     console.log(`❌ 测试 1 失败: ${error.message}`);
     failed++;
   }
-  
+
   // 测试 2: 禁止读取允许路径外的文件
   try {
     restrictedFs.readFileSync(disallowedFile, 'utf-8');
@@ -168,7 +72,7 @@ async function runTests() {
       failed++;
     }
   }
-  
+
   // 测试 3: existsSync 检查
   try {
     restrictedFs.existsSync(disallowedFile);
@@ -183,7 +87,7 @@ async function runTests() {
       failed++;
     }
   }
-  
+
   // 测试 4: 允许写入允许路径内的文件
   try {
     const testWriteFile = path.join(testDataDir, 'test-write.txt');
@@ -196,7 +100,7 @@ async function runTests() {
     console.log(`❌ 测试 4 失败: ${error.message}`);
     failed++;
   }
-  
+
   // 测试 5: 禁止写入允许路径外的文件
   try {
     restrictedFs.writeFileSync(disallowedFile, 'test content', 'utf-8');
@@ -211,7 +115,7 @@ async function runTests() {
       failed++;
     }
   }
-  
+
   // 测试 6: 管理员权限测试（多个允许路径）
   const adminFs = createRestrictedFs([testDataDir, outsideDir], testDataDir);
   try {
@@ -222,7 +126,7 @@ async function runTests() {
     console.log(`❌ 测试 6 失败: ${error.message}`);
     failed++;
   }
-  
+
   // 测试 7: 非路径方法不应该被阻止
   try {
     const stats = restrictedFs.statSync(allowedFile);
@@ -282,18 +186,51 @@ async function runTests() {
     console.log(`❌ 测试 10 失败: ${error.message}`);
     failed++;
   }
-  
+
+  // 测试 11: 允许目录内指向外部的符号链接应被拒绝（canonical 校验，issue #1342）
+  const outsideLinkTarget = path.join(outsideDir, 'symlink-target.txt');
+  const insideLinkPath = path.join(testDataDir, 'escape-link.txt');
+  try {
+    fs.writeFileSync(outsideLinkTarget, 'outside content', 'utf-8');
+    // 用原生 fs 造链接，受限 fs 只负责读
+    fs.symlinkSync(outsideLinkTarget, insideLinkPath);
+    try {
+      restrictedFs.readFileSync(insideLinkPath, 'utf-8');
+      console.log('❌ 测试 11 失败: 应该阻止读取指向外部的符号链接');
+      failed++;
+    } catch (error) {
+      if (error.message.includes('Path not allowed')) {
+        console.log('✅ 测试 11 通过: 正确阻止了指向外部的符号链接');
+        passed++;
+      } else {
+        console.log(`❌ 测试 11 失败: 错误类型不正确 - ${error.message}`);
+        failed++;
+      }
+    }
+  } catch (error) {
+    console.log(`❌ 测试 11 失败: ${error.message}`);
+    failed++;
+  } finally {
+    // 清理：先删符号链接，否则 rmdirSync 会失败
+    if (fs.existsSync(insideLinkPath)) {
+      fs.unlinkSync(insideLinkPath);
+    }
+    if (fs.existsSync(outsideLinkTarget)) {
+      fs.unlinkSync(outsideLinkTarget);
+    }
+  }
+
   // 清理测试文件
   fs.unlinkSync(allowedFile);
   fs.unlinkSync(disallowedFile);
   fs.rmdirSync(testDataDir);
   fs.rmdirSync(outsideDir);
-  
+
   console.log('');
   console.log('='.repeat(60));
   console.log(`测试结果: ${passed} 通过, ${failed} 失败`);
   console.log('='.repeat(60));
-  
+
   process.exit(failed > 0 ? 1 : 0);
 }
 
