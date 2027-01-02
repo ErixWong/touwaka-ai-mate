@@ -432,9 +432,10 @@ async function migrateTags(connection) {
         continue;
       }
 
+      // #1327-c：doc_tags 的组织列已对齐 dev 库/模型为 department_id（原 org_id）。
       await connection.execute(`
         INSERT INTO doc_tags (
-          id, org_id, name, description, created_at, updated_at
+          id, department_id, name, description, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?)
       `, [
         tag.id,
