@@ -638,4 +638,50 @@ async function execute(toolName, params) {
   }
 }
 
-module.exports = { execute, getTools };
+function getSkillDefinition() {
+  return {
+    schema_version: 1,
+    skill: {
+      id: 'standard-anchor',
+      name: 'standard-anchor',
+      description: '标准锚点识别工具集：解析锚点、读取文档章节/全文、定位引用目标。',
+      runtime: 'node',
+      entrypoint: 'index.js',
+      scenarios: [
+        {
+          id: 'anchor_parse_locate',
+          description: '解析引用锚点串，并由 outline_id 反查其所属文档与版本定位。',
+          tools: ['parse_anchor', 'get_section_locator'],
+        },
+        {
+          id: 'revision_content_reading',
+          description: '列出 revision 章节结构，逐字读取指定章节正文或整份全文（翻页读尽）。',
+          tools: ['list_revision_sections', 'read_section_context', 'read_revision_content'],
+        },
+        {
+          id: 'standard_document_resolution',
+          description: '按标准编号或标准名称定位已纳管文档，并从候选版本中选定目标 revision。',
+          tools: [
+            'find_documents_by_standard_code',
+            'find_documents_by_standard_name',
+            'get_document_revisions',
+            'select_revision_candidate',
+          ],
+        },
+        {
+          id: 'target_section_matching',
+          description: '按节号/标题/语义线索查找被引目标章节候选，并确认其所属文档版本定位。',
+          tools: ['find_section_candidates', 'list_revision_sections', 'get_section_locator'],
+        },
+        {
+          id: 'reference_gap_backfill',
+          description: '列出标准中待回填的引用缺口，核对原文与候选后写回幂等的锚点判断结果。',
+          tools: ['list_reference_gaps', 'read_revision_content', 'find_section_candidates', 'write_anchor_result'],
+        },
+      ],
+    },
+    tools: getTools(),
+  };
+}
+
+module.exports = { execute, getTools, getSkillDefinition };
