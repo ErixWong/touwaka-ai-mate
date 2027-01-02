@@ -1,7 +1,7 @@
 /**
  * issue #1327-c：dev 库 vs 建库脚本的 schema 漂移对齐（两条新升级步骤的连库验收 + 静态护栏）。
  *
- * 覆盖工单验收判据 5 的三件事：
+ * 覆盖工单验收判据 5 的四件事：
  *   S1 = 表不存在时两条新步骤的 check 判「已做过」（#1332 约定，同 `rebind doc_content_units…`
  *        的 `if (!await hasTable(...)) return true`；kb_paragraphs 的 embedding 列不在同理）。
  *   S2 = 旧形状 `doc_tags`（org_id + idx_org_name + idx_org，旧建库 DDL 逐字）⇒ check false ⇒
@@ -9,6 +9,9 @@
  *        半途态（列已改名、索引还挂旧名）同样收敛（CHANGE 后索引自动跟列，按名 DROP 再按目标名建）。
  *   S3 = 旧 `kb_paragraphs.embedding VECTOR(384)` ⇒ 收敛为 vector(1536)，行不丢、注释保留；
  *        幂等：再跑一轮 runMigrationSteps ⇒ 全 Skipped、零 DDL。
+ *   S4 = issue #1332 five-e 可选 4：`doc_tags` 同时存在 org_id（NOT NULL）与 department_id 的
+ *        半途态 ⇒ migrate 不 CHANGE、不自动删列（org_id 仍在、数据不丢），只发一行显式
+ *        console.warn（消息含两列名），索引照旧收敛（旧行为：静默 Applied 零提示）。
  *
  * 静态护栏（S0，不连库也真跑，run-tests.mjs 全量时同样生效）：把「init 建库脚本已对齐 dev 库」
  * 的六处形状钉死（mark 无内联 UNIQUE / tasks.status NOT NULL / embedding_model_id VARCHAR(50) /
@@ -419,6 +422,58 @@ test('S3 旧 kb_paragraphs.embedding VECTOR(384) ⇒ 收敛为 vector(1536)、�
     const results = await runMigrationSteps(guardConnection(conn, log2), { migrations: [STEP_EMBEDDING_WIDEN] });
     assert.deepEqual(results.applied, []);
     assert.deepEqual(results.skipped, [STEP_EMBEDDING_WIDEN.name]);
+    assert.deepEqual(log2.filter(isDdl), [], '已收敛库上不许再发 DDL');
+  });
+});
+
+test('S4 doc_tags 同时存在 org_id（NOT NULL）与 department_id（半途态）：migrate 不删列不 CHANGE、发显式 console.warn、索引照旧收敛（#1332 five-e 可选 4）', { skip: SKIP }, async (t) => {
+  await withIsolatedDb(async (conn) => {
+    // 半途态 fixture：旧 org_id 形状（S2 同源 DDL）之上手工补出 department_id —— 两列并存，
+    // 这正是旧实现「CHANGE 被跳过、check 只看 department_id+索引 ⇒ 报 Applied 却静默留 org_id」的形状。
+    await conn.execute(DDL_LEGACY_DOC_TAGS);
+    await conn.execute(
+      `INSERT INTO doc_tags (id, org_id, name) VALUES ('t_half_1', 'dept_a', '合同类'), ('t_half_2', 'dept_b', '招聘类')`,
+    );
+    await conn.execute(
+      `ALTER TABLE doc_tags ADD COLUMN department_id VARCHAR(32) NULL COMMENT '部门ID' AFTER org_id`,
+    );
+    assert.equal(await localHasColumn(conn, 'doc_tags', 'org_id'), true, '前置：org_id 在');
+    assert.equal(await localHasColumn(conn, 'doc_tags', 'department_id'), true, '前置：department_id 也在（两列并存）');
+    assert.equal(await STEP_DOC_TAGS_RENAME.check(conn), false, '目标索引未收敛 ⇒ check 必须 false');
+
+    // 收集 console.warn（t.mock.method 自带跑完还原）。
+    const warnMock = t.mock.method(console, 'warn');
+    const log = [];
+    await STEP_DOC_TAGS_RENAME.migrate(guardConnection(conn, log));
+
+    // 1) 显式告警：恰好一条，消息同时含两个列名（旧实现这里零提示）。
+    const halfWarns = warnMock.mock.calls
+      .map((c) => c.arguments.map(String).join(' '))
+      .filter((m) => m.includes('org_id') && m.includes('department_id'));
+    assert.equal(halfWarns.length, 1, `半途态必须恰好一条含两列名的 console.warn，实际全部 warn：${JSON.stringify(warnMock.mock.calls.map((c) => c.arguments))}`);
+    // 2) 不丢列、不丢数据：org_id 原样在（未自动删列），行值逐字不变。
+    assert.equal(await localHasColumn(conn, 'doc_tags', 'org_id'), true, 'org_id 必须仍在（不许自动删列/丢数据）');
+    assert.equal(await localHasColumn(conn, 'doc_tags', 'department_id'), true, 'department_id 也必须仍在');
+    assert.ok(!log.some((s) => /DROP\s+COLUMN/i.test(String(s))), `半途态收敛不得发 DROP COLUMN，实际：${log.join(' | ')}`);
+    assert.ok(!log.some((s) => /CHANGE COLUMN org_id/i.test(String(s))), '两列并存时 CHANGE 必须被跳过（否则会撞已存在的 department_id）');
+    const [rows] = await conn.execute(`SELECT id, org_id, department_id, name FROM doc_tags ORDER BY id`);
+    assert.deepEqual(rows, [
+      { id: 't_half_1', org_id: 'dept_a', department_id: null, name: '合同类' },
+      { id: 't_half_2', org_id: 'dept_b', department_id: null, name: '招聘类' },
+    ], 'org_id 列值必须原样保留（告警不伴任何数据动作）');
+
+    // 3) 索引照旧收敛（告警不阻断原有职责）。
+    assert.equal(await STEP_DOC_TAGS_RENAME.check(conn), true, '告警后索引必须照旧收敛，check 转 true');
+    assert.equal(await hasIndex(conn, 'doc_tags', 'idx_org_name'), false, 'idx_org_name 必须已拆');
+    assert.equal(await hasIndex(conn, 'doc_tags', 'idx_org'), false, 'idx_org 必须已拆');
+    assert.equal(await hasIndexDefinition(conn, 'doc_tags', 'idx_dept_name', { unique: true, columns: ['department_id', 'name'] }), true);
+    assert.equal(await hasIndexDefinition(conn, 'doc_tags', 'idx_dept', { unique: false, columns: ['department_id'] }), true);
+
+    // 4) 收敛后 check true ⇒ runMigrationSteps 判 Skipped（半途态不会造永久 pending）。
+    const log2 = [];
+    const results = await runMigrationSteps(guardConnection(conn, log2), { migrations: [STEP_DOC_TAGS_RENAME] });
+    assert.deepEqual(results.applied, []);
+    assert.deepEqual(results.skipped, [STEP_DOC_TAGS_RENAME.name]);
     assert.deepEqual(log2.filter(isDdl), [], '已收敛库上不许再发 DDL');
   });
 });

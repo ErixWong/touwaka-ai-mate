@@ -2298,6 +2298,11 @@ const MIGRATIONS = [
           CHANGE COLUMN org_id department_id VARCHAR(32) NOT NULL COMMENT '部门ID'
         `);
         console.log('  ✓ Renamed doc_tags.org_id -> department_id');
+      } else if (await hasColumn(conn, 'doc_tags', 'org_id') && await hasColumn(conn, 'doc_tags', 'department_id')) {
+        // #1332 five-e 可选 4：两列并存的半途态（改名半崩/手工补列没回填）下 CHANGE 会被跳过，
+        // 旧行为是**静默**留着 org_id（check 只看 department_id+索引 ⇒ 步骤报 Applied 零提示）。
+        // 不许自动删列（可能丢数据），只打显式告警请人工核对；索引照旧往下收敛。
+        console.warn('  ⚠️  doc_tags 同时存在 org_id 与 department_id（半途态），未自动删列，请人工核对');
       }
 
       // 2. 唯一索引 idx_dept_name：定义不对就按名先 DROP 再 ADD（照 skills.mark column add 的
