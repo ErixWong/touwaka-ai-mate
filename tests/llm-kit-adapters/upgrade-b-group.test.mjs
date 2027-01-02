@@ -375,6 +375,17 @@ function makeDocRebuildStub(state) {
         const col = (state.columns[params[1]] ?? {})[params[2]];
         return col ? [[{ COLUMN_TYPE: col.type, IS_NULLABLE: col.nullable ? 'YES' : 'NO', COLUMN_DEFAULT: null }]] : [[]];
       }
+      // getColumnType（#1332 five-d：migrate 对「列在但定义不符」的列读现有类型分流 MODIFY/报错）
+      if (/SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA\.COLUMNS/.test(text)) {
+        const col = (state.columns[params[1]] ?? {})[params[2]];
+        return col ? [[{ COLUMN_TYPE: col.type }]] : [[]];
+      }
+      // chunk_type 放宽前的元查询（必修 2：保留现有 COLUMN_TYPE/注释；表/列名是实现内插的字面量）
+      if (/SELECT COLUMN_TYPE, COLUMN_COMMENT FROM INFORMATION_SCHEMA\.COLUMNS/.test(text)) {
+        const [, table, column] = text.match(/TABLE_NAME = '(\w+)' AND COLUMN_NAME = '(\w+)'/);
+        const col = (state.columns[table] ?? {})[column];
+        return col ? [[{ COLUMN_TYPE: col.type, COLUMN_COMMENT: col.comment ?? '' }]] : [[]];
+      }
       if (/SELECT INDEX_NAME FROM INFORMATION_SCHEMA\.STATISTICS/.test(text)) {
         return (state.indexes[params[1]] ?? {})[params[2]] ? [[{ INDEX_NAME: params[2] }]] : [[]];
       }
@@ -417,7 +428,9 @@ function makeDocRebuildStub(state) {
         return [[]];
       }
       if (/^ALTER TABLE document_chunks MODIFY COLUMN chunk_type/.test(text)) {
-        state.columns.document_chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: true };
+        // #1332 five-d 必修 2：MODIFY 现在原样复用当前 COLUMN_TYPE/注释，桩也按语句回写（不再写死形状）
+        const m = text.match(/^ALTER TABLE document_chunks MODIFY COLUMN chunk_type (\S+) NULL DEFAULT NULL(?: COMMENT '(.*)')?$/);
+        state.columns.document_chunks.chunk_type = { type: m[1].toLowerCase(), nullable: true, comment: m[2] ?? '' };
         return [[]];
       }
       const dropIdx = text.match(/^ALTER TABLE document_chunks DROP INDEX `(\w+)`/);
@@ -516,7 +529,7 @@ function docRebuildLegacyV1State() {
   const chunks = state.columns.document_chunks;
   for (const name of ['outline_id', 'from_line', 'to_line', 'text_hash', 'byte_count']) delete chunks[name];
   chunks.content = { type: 'text', nullable: true };
-  chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: false };
+  chunks.chunk_type = { type: "enum('paragraph','chunk')", nullable: false, comment: '分段类型(两层结构)' };
   chunks.metadata = { type: 'json', nullable: true };
   delete state.indexes.document_chunks.idx_chunk_outline;
   state.fks = state.fks.filter((fk) => fk.constraint === 'fk_chunk_revision');
@@ -577,7 +590,7 @@ test('⑤ B‴ migrate 桩：v1 legacy 形状一次收敛；全程零 DROP / 零
       assert.ok(ddl.includes(`ALTER TABLE document_chunks ADD COLUMN ${col.add}`), `补列语句缺失：${col.name}`);
     }
     assert.ok(ddl.some((c) => /MODIFY COLUMN content LONGTEXT NULL/.test(c)), `content 必须扩宽为 LONGTEXT（目标 ${DOC_REBUILD_CHUNK_CONTENT.type}）`);
-    assert.ok(ddl.some((c) => /MODIFY COLUMN chunk_type ENUM\('paragraph','chunk'\) NULL DEFAULT NULL/.test(c)), 'chunk_type 必须放宽可空（且不 DROP）');
+    assert.ok(ddl.some((c) => /MODIFY COLUMN chunk_type enum\('paragraph','chunk'\) NULL DEFAULT NULL COMMENT '分段类型\(两层结构\)'/.test(c)), 'chunk_type 必须放宽可空（不 DROP），且原样保留当前 COLUMN_TYPE 与注释（#1332 five-d 必修 2：不硬编码 ENUM/注释）');
     assert.ok(!ddl.some((c) => /DROP COLUMN/.test(c)), 'chunk_type/metadata 不 DROP');
     assert.ok(ddl.some((c) => /ADD INDEX `idx_chunk_outline` \(`outline_id`\)/.test(c)), '缺的 idx_chunk_outline 必须补');
     for (const idx of DOC_REBUILD_CHUNK_INDEXES) {
