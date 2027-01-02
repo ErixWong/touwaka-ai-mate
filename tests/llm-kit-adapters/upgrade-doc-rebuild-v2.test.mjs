@@ -1537,6 +1537,11 @@ test('D5 content 是族外类型（INT）：check false ⇒ migrate 抛显式错
       !sqlLog.some((sql) => /ADD COLUMN content|MODIFY COLUMN content/i.test(sql)),
       `族外只报错不改列，不得偷发 content DDL，实际：${sqlLog.filter((s) => /content/i.test(s)).join(' | ')}`,
     );
+    assert.deepEqual(
+      sqlLog.filter(isDdlSql).map((s) => s.replace(/\s+/g, ' ').slice(0, 160)),
+      [],
+      `D5 标题写「零 DDL」：族外抛错前不该发任何 DDL，实际：${sqlLog.filter(isDdlSql).join(' | ')}`,
+    );
     assertNoDestructiveSql(sqlLog, 'D5 族外显式失败');
 
     const still = await columnMeta(conn, FIXTURE_DB, 'document_chunks', 'content');

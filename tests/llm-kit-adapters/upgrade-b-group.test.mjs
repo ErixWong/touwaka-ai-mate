@@ -743,8 +743,12 @@ test('⑤ B‴ 静态守卫：check/migrate 共用规格常量，旧机制归零
   // #1332 five-e 可选 1：chunk_type 的 MODIFY 不得退回硬编码取值域/硬编码注释（five-d 必修 2 的
   // bug 源头）。抓这个 bug 的连库用例（D3，upgrade-doc-rebuild-v2）平时全 skip（DB_NAME 不在
   // 演练库白名单），静态守卫才是常驻护栏。
-  assert.ok(!/ENUM\('paragraph',\s*'chunk'\)/i.test(migrateSrc), '⑤ migrate 不得再硬编码 chunk_type 的 ENUM 取值域（#1332 five-d 必修 2）');
-  assert.ok(!/COMMENT '分段类型/.test(migrateSrc), '⑤ migrate 不得硬编码 chunk_type 注释（#1332 five-d 必修 2）');
+  // 在**去注释后的源码**上匹配（migrate.toString() 含 JS 注释，注释里引用历史字面量不该被误伤）；
+  // 正则不写右括号 + `\s*` 可跨行，`ENUM(\n 'paragraph',\n 'chunk'` 这类写法也能咬住。
+  // 边界：只盯 migrate 这一层——若将来挪进模块级 helper，由 D3 连库用例作第二道闸。
+  const migrateSrcNoComments = migrateSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  assert.ok(!/ENUM\(\s*'paragraph'\s*,\s*'chunk'/i.test(migrateSrcNoComments), '⑤ migrate 不得再硬编码 chunk_type 的 ENUM 取值域（#1332 five-d 必修 2）');
+  assert.ok(!/COMMENT '分段类型/.test(migrateSrcNoComments), '⑤ migrate 不得硬编码 chunk_type 注释（#1332 five-d 必修 2）');
 
   // 单一 DDL 来源：两张表在 create 步骤与 ⑤ 引用同一份常量
   const outlinesCreate = findStep('document_outlines table create').migrate.toString();
